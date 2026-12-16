@@ -1,3 +1,55 @@
+# Vodka Legacy LowSpec
+
+Fork experimental independente do [Vodka Legacy / NoMesh](https://github.com/cgz12345/vodka-legacy), focado em otimizações reais de código para GPUs com 4 GB de VRAM e processadores Intel de 7ª e 8ª geração. Não é uma versão oficial do jogo nem uma promessa de desempenho.
+
+## Hardware-alvo
+
+| Componente | Referência |
+| --- | --- |
+| GPU | NVIDIA GTX 1050 Ti, Pascal, 4 GB de VRAM; GTX série 10 sem Mesh Shaders nativos |
+| CPU | Intel Core i7-7700HQ (4 núcleos físicos, 8 threads); Intel Core de 7ª/8ª geração |
+| Topologias | 4C/4T, 4C/8T, 6C/6T e 6C/12T |
+| Instruções | AVX2, FMA e F16C, com detecção de capacidades |
+| RAM | 16–24 GB (referência: 24 GB) |
+| Plataforma | Windows 11, SSD para runtime, dados e cache |
+| Renderização | 1280×720, FSR 1.0 quando disponível, sem geração de quadros nos benchmarks |
+
+## Objetivos e prioridades
+
+- [ ] **P0 — Baseline reproduzível:** compilar e testar o upstream sem alterações, fixando commit, toolchain e dependências.
+- [ ] **P0 — Estabilidade:** investigar Device Removed/Hung, sincronização, fences, barreiras, ciclo de vida de recursos e pressão de memória; preservar estabilidade do sistema e rollback.
+- [ ] **P0 — VRAM de 4 GB:** orçamento adaptativo com DXGI, pools e residência de recursos; reduzir alocações redundantes e movimentação entre VRAM e RAM sem comprometer correção.
+- [ ] **P0 — Mesh Shaders:** otimizar a emulação por compute/rasterização em Pascal, buffers intermediários, dispatches e geometria; preservar personagens e cenário.
+- [ ] **P1 — CPU Intel Gen 7/8:** detectar núcleos físicos e threads lógicas, ajustar workers de compilação e renderização, avaliar AVX2/FMA/F16C e limites térmicos de notebooks.
+- [ ] **P1 — Qualidade funcional:** investigar texturas de NPCs, mipmaps, texture streaming e defeitos de materiais, sem sacrificar geometria essencial.
+- [ ] **P1 — Desempenho:** perfil LowSpec 720p, FSR 1.0, sombras e iluminação simplificadas, redução de trabalho gráfico redundante; medir ganhos isoladamente.
+- [ ] **P2 — Cache e loading:** reaproveitar shaders e pipelines compatíveis, reduzir recompilação e tempo de carregamento no SSD.
+- [ ] **P2 — Infraestrutura:** CI, regressões gráficas, telemetria e builds reproduzíveis, preservando a licença e os créditos upstream.
+
+## Baseline observada e metas
+
+Resultados preliminares relatados em GTX 1050 Ti / i7-7700HQ: 1,9–3 FPS em gameplay, 17–19,4 FPS no menu de pausa, frame time de aproximadamente 354–539 ms, GPU 99–100%, VRAM dedicada 3,9/4 GB, RAM 19,8/23,9 GB e loading inicial superior a 10 minutos. A versão e as condições exatas deverão ser fixadas em um novo benchmark controlado.
+
+| Marco | FPS base em gameplay (meta experimental) |
+| --- | ---: |
+| Inicial | 5 |
+| Intermediário | 10 |
+| Jogabilidade limitada | 15 |
+| Ambicioso | 20 |
+| Longo prazo | 30 |
+
+Metas não são previsões nem garantias. Comparar a mesma cena, resolução, configurações, driver e estado do cache, com frame generation desligado. Registrar FPS, frame time, memória, qualidade visual e estabilidade; não confundir FPS de menu com gameplay.
+
+## Desenvolvimento
+
+A base de desenvolvimento será a branch upstream `vodka-dev`, fixada em um commit verificável. Manter uma referência pública de recuperação e uma branch `develop` para alterações LowSpec. Trabalhar em patches e ferramentas de integração reproduzíveis, não apenas na árvore gerada. Não depender de launchers de terceiros. Não distribuir arquivos proprietários do jogo, binários ou caches de terceiros sem autorização. Respeitar GPL-3.0-or-later e avisos/licenças dos componentes.
+
+**Estado:** planejamento inicial; nenhuma otimização LowSpec foi implementada ou validada ainda.
+
+---
+
+## Documentação original do Vodka Legacy
+
 # Vodka Legacy
 
 **Independent versioning:** Vodka Legacy (formerly Vodka NoMesh / `larp-nomesh-patch`) is an independent community-maintained compatibility fork of [upstream Vodka](https://github.com/skuza-oss/vodka) and LARP. Our release numbers, such as **v0.8.8**, are assigned independently and have no numerical correspondence to upstream Vodka release numbers. For example, Vodka Legacy v0.8.8 uses upstream Vodka v0.7.6; it is not upstream Vodka v0.8.8. Upstream version numbers may advance separately.
