@@ -1,54 +1,54 @@
 # Vodka Legacy LowSpec
 
-Fork experimental independente do [Vodka Legacy / NoMesh](https://github.com/cgz12345/vodka-legacy), focado em otimizações reais de código para GPUs com 4 GB de VRAM e processadores Intel de 7ª e 8ª geração. Não é uma versão oficial do jogo nem uma promessa de desempenho.
+An independent experimental fork of [Vodka Legacy / NoMesh](https://github.com/cgz12345/vodka-legacy), focused on source-level optimizations for GPUs with 4 GB of VRAM and 7th- and 8th-generation Intel processors. This is neither an official version of the game nor a guarantee of performance.
 
-## Hardware-alvo
+## Target Hardware
 
-| Componente | Referência |
+| Component | Reference |
 | --- | --- |
-| GPU | NVIDIA GTX 1050 Ti, Pascal, 4 GB de VRAM; GTX série 10 sem Mesh Shaders nativos |
-| CPU | Intel Core i7-7700HQ (4 núcleos físicos, 8 threads); Intel Core de 7ª/8ª geração |
-| Topologias | 4C/4T, 4C/8T, 6C/6T e 6C/12T |
-| Instruções | AVX2, FMA e F16C, com detecção de capacidades |
-| RAM | 16–24 GB (referência: 24 GB) |
-| Plataforma | Windows 11, SSD para runtime, dados e cache |
-| Renderização | 1280×720, FSR 1.0 quando disponível, sem geração de quadros nos benchmarks |
+| GPU | NVIDIA GTX 1050 Ti, Pascal, 4 GB of VRAM; GTX 10 series without native mesh shader support |
+| CPU | Intel Core i7-7700HQ (4 physical cores, 8 threads); 7th- and 8th-generation Intel Core processors |
+| CPU topologies | 4C/4T, 4C/8T, 6C/6T, and 6C/12T |
+| Instruction sets | AVX2, FMA, and F16C, with feature detection |
+| RAM | 16–24 GB (reference: 24 GB) |
+| Platform | Windows 11, SSD for runtime, data, and cache |
+| Rendering | 1280×720, FSR 1.0 when available, with frame generation disabled for benchmarks |
 
-## Objetivos e prioridades
+## Objectives and Priorities
 
-- [ ] **P0 — Baseline reproduzível:** compilar e testar o upstream sem alterações, fixando commit, toolchain e dependências.
-- [ ] **P0 — Estabilidade:** investigar Device Removed/Hung, sincronização, fences, barreiras, ciclo de vida de recursos e pressão de memória; preservar estabilidade do sistema e rollback.
-- [ ] **P0 — VRAM de 4 GB:** orçamento adaptativo com DXGI, pools e residência de recursos; reduzir alocações redundantes e movimentação entre VRAM e RAM sem comprometer correção.
-- [ ] **P0 — Mesh Shaders:** otimizar a emulação por compute/rasterização em Pascal, buffers intermediários, dispatches e geometria; preservar personagens e cenário.
-- [ ] **P1 — CPU Intel Gen 7/8:** detectar núcleos físicos e threads lógicas, ajustar workers de compilação e renderização, avaliar AVX2/FMA/F16C e limites térmicos de notebooks.
-- [ ] **P1 — Qualidade funcional:** investigar texturas de NPCs, mipmaps, texture streaming e defeitos de materiais, sem sacrificar geometria essencial.
-- [ ] **P1 — Desempenho:** perfil LowSpec 720p, FSR 1.0, sombras e iluminação simplificadas, redução de trabalho gráfico redundante; medir ganhos isoladamente.
-- [ ] **P2 — Cache e loading:** reaproveitar shaders e pipelines compatíveis, reduzir recompilação e tempo de carregamento no SSD.
-- [ ] **P2 — Infraestrutura:** CI, regressões gráficas, telemetria e builds reproduzíveis, preservando a licença e os créditos upstream.
+- [ ] **P0 — Reproducible baseline:** Build and test unmodified upstream code, pinning the commit, toolchain, and dependencies.
+- [ ] **P0 — Stability:** Investigate Device Removed/Hung errors, synchronization, fences, barriers, resource lifetimes, and memory pressure; preserve system stability and rollback capabilities.
+- [ ] **P0 — 4 GB VRAM:** Implement adaptive memory budgeting using DXGI, optimize memory pools and resource residency, and reduce redundant allocations and transfers between VRAM and RAM without compromising correctness.
+- [ ] **P0 — Mesh shaders:** Optimize compute/rasterization-based emulation on Pascal, intermediate buffers, dispatches, and geometry processing; preserve characters and environments.
+- [ ] **P1 — 7th/8th-generation Intel CPUs:** Detect physical cores and logical threads, tune compilation and rendering workers, and evaluate AVX2/FMA/F16C optimizations and laptop thermal limits.
+- [ ] **P1 — Visual correctness:** Investigate NPC textures, mipmaps, texture streaming, and material defects without sacrificing essential geometry.
+- [ ] **P1 — Performance:** Develop a 720p LowSpec profile with FSR 1.0, simplified shadows and lighting, and reduced redundant graphics workloads; measure individual improvements.
+- [ ] **P2 — Cache and loading:** Reuse compatible shaders and pipelines, reduce recompilation, and shorten loading times on SSDs.
+- [ ] **P2 — Infrastructure:** Establish CI, graphics regression testing, telemetry, and reproducible builds while preserving upstream licensing and credits.
 
-## Baseline observada e metas
+## Observed Baseline and Performance Targets
 
-Resultados preliminares relatados em GTX 1050 Ti / i7-7700HQ: 1,9–3 FPS em gameplay, 17–19,4 FPS no menu de pausa, frame time de aproximadamente 354–539 ms, GPU 99–100%, VRAM dedicada 3,9/4 GB, RAM 19,8/23,9 GB e loading inicial superior a 10 minutos. A versão e as condições exatas deverão ser fixadas em um novo benchmark controlado.
+Preliminary results reported on a GTX 1050 Ti / i7-7700HQ system: 1.9–3 FPS during gameplay, 17–19.4 FPS in the pause menu, approximately 354–539 ms frame times, 99–100% GPU utilization, 3.9/4 GB dedicated VRAM usage, 19.8/23.9 GB RAM usage, and initial loading times exceeding 10 minutes. The exact build and test conditions must be established in a new controlled benchmark.
 
-| Marco | FPS base em gameplay (meta experimental) |
+| Milestone | Base gameplay FPS (experimental target) |
 | --- | ---: |
-| Inicial | 5 |
-| Intermediário | 10 |
-| Jogabilidade limitada | 15 |
-| Ambicioso | 20 |
-| Longo prazo | 30 |
+| Initial | 5 |
+| Intermediate | 10 |
+| Limited playability | 15 |
+| Ambitious | 20 |
+| Long-term | 30 |
 
-Metas não são previsões nem garantias. Comparar a mesma cena, resolução, configurações, driver e estado do cache, com frame generation desligado. Registrar FPS, frame time, memória, qualidade visual e estabilidade; não confundir FPS de menu com gameplay.
+These targets are neither forecasts nor guarantees. Compare the same scene, resolution, settings, driver, and cache state with frame generation disabled. Record FPS, frame times, memory usage, visual quality, and stability; do not confuse menu FPS with gameplay FPS.
 
-## Desenvolvimento
+## Development
 
-A base de desenvolvimento será a branch upstream `vodka-dev`, fixada em um commit verificável. Manter uma referência pública de recuperação e uma branch `develop` para alterações LowSpec. Trabalhar em patches e ferramentas de integração reproduzíveis, não apenas na árvore gerada. Não depender de launchers de terceiros. Não distribuir arquivos proprietários do jogo, binários ou caches de terceiros sem autorização. Respeitar GPL-3.0-or-later e avisos/licenças dos componentes.
+Development will be based on the upstream `vodka-dev` branch, pinned to a verifiable commit. Maintain a public rollback reference and a `develop` branch for LowSpec changes. Work on reproducible patches and integration tools rather than modifying only the generated source tree. Do not depend on third-party launchers. Do not distribute proprietary game files or third-party binaries or caches without authorization. Respect GPL-3.0-or-later and component-specific license notices.
 
-**Estado:** planejamento inicial; nenhuma otimização LowSpec foi implementada ou validada ainda.
+**Status:** Initial planning; no LowSpec optimizations have been implemented or validated yet.
 
 ---
 
-## Documentação original do Vodka Legacy
+## Original Vodka Legacy Documentation
 
 # Vodka Legacy
 
