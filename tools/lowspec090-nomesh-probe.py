@@ -193,6 +193,42 @@ with zipfile.ZipFile(archive) as z:
                                          "adapted_blob": git_blob(result)}
     else:
         report["shader_finalization"] = {"public_test_helper_staged": False, "reason": "method_anchor_mismatch"}
+    # The actual layout regressions also require the public DXIL
+    # output-store inspection method. Locate its pinned implementation
+    # and add it to the same native impl, never weakening the assertions.
+    inspect_name = "store_output_calls_in_block"
+    definitions = []
+    for member in sorted(names):
+        if member.startswith(prefix + "crates/") and member.endswith(".rs"):
+            data = z.read(member).replace(b"\r\n", b"\n")
+            block = method(data, inspect_name)
+            if block:
+                definitions.append((member[len(prefix):], data, block))
+    report["public_store_output_inspector"] = {"staged": False, "definitions": len(definitions)}
+    if len(definitions) == 1:
+        rel, reference, block = definitions[0]
+        dest = root / rel
+        if dest.is_file():
+            raw = dest.read_bytes().replace(b"\r\n", b"\n")
+            impls = list(re.finditer(rb"(?m)^impl[^\n{]*\{[ \t]*\n", reference[:block[0]]))
+            if impls and not method(raw, inspect_name):
+                decl = impls[-1][0]
+                if raw.count(decl) == 1:
+                    # Preserve direct public method attributes (including
+                    # feature gates) rather than invent a runtime fallback.
+                    start = block[0]
+                    preceding = reference[:start].splitlines(keepends=True)
+                    for line in reversed(preceding):
+                        if re.fullmatch(rb"    #\[[^\n]+\]\n", line):
+                            start -= len(line)
+                        else:
+                            break
+                    definition = reference[start:block[3]] + b"\n"
+                    result = raw.replace(decl, decl + definition + b"\n", 1)
+                    dest.write_bytes(result)
+                    report["public_store_output_inspector"] = {"staged": True,
+                        "module": rel, "public_method_sha256": hashlib.sha256(definition).hexdigest(),
+                        "adapted_blob": git_blob(result)}
     # Fix the missing HostShader field on the native DXIL-only
     # replacement path. It cannot synthesize mesh output metadata:
     # require the public reference to declare this exact None.
@@ -350,7 +386,7 @@ public["crates/larp-shader/src/emit/lower.rs"] = (
     "emu_uav_handle emu_uav1_handle emu_cbv_handle is_mesh mesh_thread "
     "MESH_VS_INDEXED MESH_FUSED_INDEX MESH_INDEX_ONLY MESH_DEPTH_PACK MESH_OUTPUT_MASK"
 )
-public["crates/larp-shader/src/emit/shader.rs"] = (
+public["crates/larp-shader/src/emit/shader.rs"] = public.get("crates/larp-shader/src/emit/shader.rs", "") + (
     "vertex_lanes refused vertex_refusal uses_lds wave32_on_64 wave_ballot wave32_op "
     "raw_op physical_half upper_half dxil_wave_size finish_module host_threads record recording"
 )
@@ -451,7 +487,8 @@ print(json.dumps({"cargo_exit_code": rc,
 # Print sanitized receipt fields only, not raw compiler output.
 print(json.dumps({"shader_finalization": report.get("shader_finalization"),
                   "shader_replace_mesh_metadata": report.get("shader_replace_mesh_metadata"),
-                  "host_shader_stub_metadata": report.get("host_shader_stub_metadata")}))
+                  "host_shader_stub_metadata": report.get("host_shader_stub_metadata"),
+                  "public_store_output_inspector": report.get("public_store_output_inspector")}))
 for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
     result = report.get(phase)
     if result is not None:
