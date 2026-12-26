@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/lowspec090-nomesh-probe.yml'
       - 'tools/apply-lowspec090-mesh-shader-abi.py'
+      - 'tools/apply-lowspec090-mesh-wave.py'
+      - 'tools/lowspec090-mesh-wave.rs'
 permissions:
   contents: read
 concurrency:
@@ -60,7 +62,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "NoMesh shader ABI and GPU record/HWM dependency integration; runtime callers pending",
+              "scope": "NoMesh physical-wave selection and noninitializing host probe; runtime callers pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -89,6 +91,32 @@ jobs:
               raise SystemExit(abi.returncode)
           report["shader_abi"] = json.loads(abi.stdout)
           save()
+          wave = subprocess.run([sys.executable, str(pathlib.Path.cwd() / "tools/apply-lowspec090-mesh-wave.py"),
+                                 "--source", str(root)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          if wave.returncode != 0:
+              report["physical_wave_stage_exit_code"] = wave.returncode
+              save()
+              raise SystemExit(wave.returncode)
+          report["physical_wave_stage"] = json.loads(wave.stdout)
+          save()
+          # This standalone Rust module has no GPU/game dependency. Run the
+          # native hardware-choice regressions even while the full shader
+          # unit-test target still has unrelated unresolved translation scopes.
+          wave_test_exe = report_path.parent / "lowspec090-mesh-wave-tests.exe"
+          wave_compile = subprocess.run(["rustc", "--edition=2021", "--test", "--crate-name", "lowspec_mesh_wave",
+                                         str(root / "crates/larp-shader/src/emit/mesh_wave.rs"), "-o", str(wave_test_exe)],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          report["physical_wave_test_compile"] = wave_compile.returncode
+          save()
+          if wave_compile.returncode:
+              raise SystemExit(wave_compile.returncode)
+          wave_test = subprocess.run([str(wave_test_exe), "--test-threads=1"], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+          wave_count = re.search(r"test result: ok\. (\d+) passed; 0 failed", wave_test.stdout)
+          report["physical_wave_tests"] = {"exit_code": wave_test.returncode, "tests_passed": int(wave_count.group(1)) if wave_count else 0}
+          save()
+          if wave_test.returncode or report["physical_wave_tests"]["tests_passed"] != 2:
+              raise SystemExit(1)
           pairs = (
               ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
               ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
