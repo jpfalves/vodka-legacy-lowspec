@@ -89,3 +89,34 @@ jobs:
             throw "Windows baseline typecheck failed (exit $code)."
           }
           Write-Host "Windows budget-only typecheck passed. No mesh integration or executable package yet."
+      - name: Execute embedded Windows budget regressions (not gameplay)
+        working-directory: vodka-base
+        run: |
+          $log = "$env:RUNNER_TEMP\lowspec-budget-tests.log"
+          cargo test --locked -p larp-gpu --lib cardmem::lowspec_budget::tests:: -- --test-threads=1 *> $log
+          $code = $LASTEXITCODE
+          $summary = Select-String -Path $log -Pattern 'test result: ok\. ([0-9]+) passed; 0 failed' | Select-Object -Last 1
+          if ($code -ne 0 -or $null -eq $summary) {
+            $codes = Select-String -Path $log -Pattern 'error\[E[0-9]+\]' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+            Write-Host ("Compiler error codes: " + ($codes -join ', '))
+            throw "Embedded Windows budget tests failed (exit $code)."
+          }
+          $passed = [int]$summary.Matches[0].Groups[1].Value
+          if ($passed -lt 3) { throw "Expected at least three embedded budget regression tests; observed $passed." }
+          Write-Host "Embedded Windows budget tests passed: $passed. No mesh integration, game test or executable ZIP."
+          $receipt = [ordered]@{
+            base = "e71f45ab581e2a6e4562e3dd4413ee72a29add5b"
+            wrapper = "${{ github.sha }}"
+            tests_passed = $passed
+            test_scope = "larp-gpu embedded budget governor; Windows x64"
+            mesh_integrated = $false
+            gameplay_verified = $false
+            executable_package = $false
+          }
+          $receipt | ConvertTo-Json | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\lowspec090-windows-budget-tests.json"
+      - name: Upload Windows budget regression receipt only
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowspec090-windows-budget-test-evidence
+          path: ${{ runner.temp }}/lowspec090-windows-budget-tests.json
+          if-no-files-found: error
