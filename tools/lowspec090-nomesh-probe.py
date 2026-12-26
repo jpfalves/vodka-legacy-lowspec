@@ -229,19 +229,66 @@ with zipfile.ZipFile(archive) as z:
             return receipt
         matches = [m[0] for m in re.finditer(rb"(?m)^impl[^\n{]*\{[ \t]*\n", raw)
                    if re.sub(rb"\s+", b"", m[0]) == re.sub(rb"\s+", b"", owner)]
-        if len(matches) != 1:
+        definition = reference[block[0]:block[3]] + b"\n"
+        assert b"todo!" not in definition and b"unimplemented!" not in definition
+        if len(matches) == 1:
+            result = raw.replace(matches[0], matches[0] + definition + b"\n", 1)
+        elif name == "uav_buffer_now" and matches:
+            # Multiple inherent blocks of Host are legitimate. Anchor the
+            # new method to the uniquely identified native sibling allocator,
+            # and verify that both public and native impl types match.
+            sibling = method(raw, "uav_buffer")
+            sibling_owner = impl_at(raw, sibling[0]) if sibling else None
+            if not sibling_owner or re.sub(rb"\s+", b"", sibling_owner) != re.sub(rb"\s+", b"", owner):
+                receipt["reason"] = "native_allocator_sibling_not_verified"
+                return receipt
+            end = sibling[3]
+            result = raw[:end] + b"\n\n" + definition + raw[end:]
+            receipt["anchor"] = "uav_buffer"
+        else:
             receipt["reason"] = "native_impl_not_unique"
             receipt["matching_impls"] = len(matches)
             return receipt
-        definition = reference[block[0]:block[3]] + b"\n"
-        assert b"todo!" not in definition and b"unimplemented!" not in definition
-        result = raw.replace(matches[0], matches[0] + definition + b"\n", 1)
         dest.write_bytes(result)
         receipt.update({"staged": True, "public_method_sha256": hashlib.sha256(definition).hexdigest(),
                         "adapted_blob": git_blob(result)})
         return receipt
     report["immediate_uav_barrier"] = port_gpu_method("uav_buffer_now")
     report["mesh_close_trace"] = port_gpu_method("trace_close")
+    report["mesh_close_trace_enabled"] = port_gpu_method("close_trace_enabled")
+    # Cache safety: only initialize a native cache entry with None if the
+    # pinned Legacy decoder itself represents that exact path as non-mesh.
+    # Otherwise retain the compiler error until real mesh cache identity
+    # and serialization are ported; never silently discard mesh metadata.
+    cache_rel = "crates/larp-gpu/src/shader_cache.rs"
+    cache_path = root / cache_rel
+    raw = cache_path.read_bytes().replace(b"\r\n", b"\n")
+    reference = z.read(prefix + cache_rel).replace(b"\r\n", b"\n")
+    def decode_region(data):
+        declarations = list(re.finditer(rb"(?m)^fn decode\s*\(", data))
+        if len(declarations) != 1:
+            return None
+        start = declarations[0].start()
+        end = re.search(rb"(?m)^\}[ \t]*$", data[start:])
+        return (start, start + end.end()) if end else None
+    nr, pr = decode_region(raw), decode_region(reference)
+    report["mesh_cache_metadata"] = {"staged": False}
+    if nr and pr:
+        original = raw[nr[0]:nr[1]]
+        verified = reference[pr[0]:pr[1]]
+        literal = rb"(?m)(\bHostShader\s*\{\n)([ \t]+)(stage\s*[:,])"
+        if (len(re.findall(literal, original)) == 1
+                and re.search(rb"\bmesh_emu\s*:\s*None\b", verified)
+                and not re.search(rb"\bmesh_emu\s*:", original)):
+            replacement = re.sub(literal, lambda m: m[1] + m[2] + b"mesh_emu: None,\n" + m[2] + m[3], original, count=1)
+            result = raw[:nr[0]] + replacement + raw[nr[1]:]
+            cache_path.write_bytes(result)
+            report["mesh_cache_metadata"] = {"staged": True, "reference_decoder_is_nonmesh": True,
+                                             "adapted_blob": git_blob(result)}
+        else:
+            report["mesh_cache_metadata"] = {"staged": False,
+                "reference_has_mesh_field": bool(re.search(rb"\bmesh_emu\b", verified)),
+                "reference_nonmesh_literal": bool(re.search(rb"\bmesh_emu\s*:\s*None\b", verified))}
     # The actual layout regressions also require the public DXIL
     # output-store inspection method. Locate its pinned implementation
     # and add it to the same native impl, never weakening the assertions.
@@ -539,7 +586,9 @@ print(json.dumps({"shader_finalization": report.get("shader_finalization"),
                   "host_shader_stub_metadata": report.get("host_shader_stub_metadata"),
                   "public_store_output_inspector": report.get("public_store_output_inspector"),
                   "immediate_uav_barrier": report.get("immediate_uav_barrier"),
-                  "mesh_close_trace": report.get("mesh_close_trace")}))
+                  "mesh_close_trace": report.get("mesh_close_trace"),
+                  "mesh_close_trace_enabled": report.get("mesh_close_trace_enabled"),
+                  "mesh_cache_metadata": report.get("mesh_cache_metadata")}))
 for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
     result = report.get(phase)
     if result is not None:
