@@ -10,7 +10,7 @@ GitHub compare reports 394 upstream commits between 0.8.1 and 0.9.0. Original 0.
 
 ## Reconstruct
 
-Use the authorized private source checkout or a Git bundle that preserves both commits and their trees. The CI uses read-only `VODKA_SOURCE_READ_TOKEN` (fine-grained GitHub token scoped to `jpfalves/vodka-source`, Contents read), stored as an Actions secret in the fork; never put credentials in code, logs or chat. Source preflight uploads only the identity/conflict report. It neither builds nor publishes a binary.
+Use the authorized private source checkout or a Git bundle that preserves both commits and their trees. The CI uses read-only `VODKA_SOURCE_READONLY_KEY` (fine-grained GitHub token scoped to `jpfalves/vodka-source`, Contents read), stored as an Actions secret in the fork; never put credentials in code, logs or chat. Source preflight uploads only the identity/conflict report. It neither builds nor publishes a binary.
 
 ```powershell
 python tools/test-prepare-lowspec090.py
