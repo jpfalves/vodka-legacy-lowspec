@@ -219,6 +219,17 @@ jobs:
               assert not re.search(rb"\bpub\s+use\s+mesh_emu::[^;]*\bMeshEmu\b", before), "Existing MeshEmu export"
               parent.write_bytes(before.rstrip(b"\r\n") + b"\npub use mesh_emu::{MeshEmu, MeshOutput, INDIRECT_SLOT_MAP_FLAG};\n")
               report["mesh_emu_export"] = True
+              # Recognize symbols only from pinned public counterparts.
+              # No private source or rendered compiler message is exported.
+              for known in (
+                  "crates/larp-gpu/src/draw.rs", "crates/larp-gpu/src/host.rs",
+                  "crates/larp-gpu/src/shader.rs", "crates/larp-gpu/src/lib.rs",
+                  "crates/larp-gpu/src/cardmem.rs", "crates/larp-gpu/src/descriptor/stage.rs",
+                  "crates/larp-gpu/src/resource.rs", "crates/larp-gpu/src/pipeline.rs",
+                  "crates/larp-shader/src/lib.rs", "crates/larp-shader/src/emit/mod.rs",
+              ):
+                  if prefix + known in names:
+                      public[known] = z.read(prefix + known).decode("utf-8")
           save()
           # For the adapted native lowerer, recognize only selected public
           # Legacy mesh identifiers, never raw diagnostics or source snippets.
@@ -311,6 +322,14 @@ jobs:
                             "shader_layout_test": report.get("shader_layout_test", {}).get("tests_passed"),
                             "gpu_check": report.get("gpu_check", {}).get("error_counts"),
                             "mesh_integrated": False, "executable_package": False}))
+          # Print sanitized receipt fields only, not raw compiler output.
+          for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
+              result = report.get(phase)
+              if result is not None:
+                  print(json.dumps({"phase": phase, "exit_code": result["cargo_exit_code"],
+                                    "error_counts": result["error_counts"], "tests_passed": result["tests_passed"],
+                                    "public_module_errors": result["public_module_errors"],
+                                    "public_module_errors_total": result["public_module_errors_total"]}))
           raise SystemExit(rc)
           '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
           python "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
