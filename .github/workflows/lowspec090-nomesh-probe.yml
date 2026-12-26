@@ -60,7 +60,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "NoMesh shader ABI and module integration typecheck; runtime callers pending",
+              "scope": "NoMesh shader ABI and GPU record/HWM dependency integration; runtime callers pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -114,6 +114,50 @@ jobs:
                   (root / parent).write_bytes(before.rstrip(b"\r\n") + b"\n" + declarations[0].strip() + b"\n")
                   public[module] = data.decode("utf-8")
                   report["modules"].append({"path": module, "sha256": hashlib.sha256(data).hexdigest()})
+              # The prior check reached GPU code but failed on the two missing
+              # mesh child modules and on the benchmark dependency. Take their
+              # actual implementations from the same verified final archive;
+              # never stub recording, resource tracking, or statistics.
+              gpu_parent = "crates/larp-gpu/src/lib.rs"
+              mesh_parent = "crates/larp-gpu/src/mesh_emu.rs"
+              shader_parent = "crates/larp-shader/src/emit/mod.rs"
+              children = (
+                  ("crates/larp-gpu/src/mesh_emu/record.rs", mesh_parent, "record", False),
+                  ("crates/larp-gpu/src/mesh_emu/hwm.rs", mesh_parent, "hwm", False),
+                  ("crates/larp-gpu/src/benchmark.rs", gpu_parent, "benchmark", True),
+              )
+              for module, parent, name, insert_decl in children:
+                  # Rust also accepts a directory module. Resolve exactly one
+                  # canonical source path in the verified archive.
+                  candidates = [p for p in (module, module[:-3] + "/mod.rs") if prefix + p in names]
+                  assert len(candidates) == 1 and prefix + parent in names, "Missing or ambiguous measured dependency"
+                  module = candidates[0]
+                  dest = root / module
+                  assert not dest.exists(), "Existing dependency requires manual review"
+                  decl = (rb"(?m)^[ \t]*(?:pub(?:\([^\n)]*\))?[ \t]+)?mod[ \t]+"
+                          + name.encode() + rb"[ \t]*;[ \t]*\r?$")
+                  declarations = re.findall(decl, z.read(prefix + parent))
+                  assert len(declarations) == 1, "Public dependency declaration missing or ambiguous"
+                  before = (root / parent).read_bytes()
+                  if insert_decl:
+                      assert not re.search(decl, before), "Existing declaration requires manual review"
+                      (root / parent).write_bytes(before.rstrip(b"\r\n") + b"\n" + declarations[0].strip() + b"\n")
+                  else:
+                      assert len(re.findall(decl, before)) == 1, "Staged parent declaration mismatch"
+                  data = z.read(prefix + module)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(data)
+                  public[module] = data.decode("utf-8")
+                  report["modules"].append({"path": module, "sha256": hashlib.sha256(data).hexdigest()})
+              # GPU references the public shader output ABI type. Export the
+              # real type; do not introduce a parallel or placeholder ABI.
+              upstream = z.read(prefix + shader_parent)
+              assert re.search(rb"\bpub\s+use\s+mesh_emu::\{[^}]*\bMeshEmu\b[^}]*\}", upstream), "Public MeshEmu export missing"
+              parent = root / shader_parent
+              before = parent.read_bytes()
+              assert not re.search(rb"\bpub\s+use\s+mesh_emu::[^;]*\bMeshEmu\b", before), "Existing MeshEmu export"
+              parent.write_bytes(before.rstrip(b"\r\n") + b"\npub use mesh_emu::MeshEmu;\n")
+              report["mesh_emu_export"] = True
           save()
           # Never echo rendered diagnostics: they can contain private source.
           def measure(cmd):
@@ -163,7 +207,19 @@ jobs:
               save()
               gpu = measure(["cargo", "check", "--locked", "-p", "larp-gpu", "--lib", "--message-format=json"])
               report["gpu_check"] = gpu
+              if gpu["cargo_exit_code"] == 0:
+                  record_tests = {}
+                  for case in ("wide_fast_cap_preserves_all_groups_and_does_not_extend_coverage",
+                               "wide_fast_allocation_preserves_coverage_at_capacity_boundaries",
+                               "prep_root_replay_across_pipeline_switches"):
+                      record_tests[case] = measure(["cargo", "test", "--locked", "-p", "larp-gpu", "--lib",
+                                                    "--message-format=json", case, "--", "--test-threads=1"])
+                  report["gpu_record_tests"] = record_tests
+                  save()
               rc = gpu["cargo_exit_code"] or test["cargo_exit_code"] or (0 if test["tests_passed"] == 1 else 1)
+              if not rc and any(v["cargo_exit_code"] != 0 or v["tests_passed"] != 1
+                                for v in report.get("gpu_record_tests", {}).values()):
+                  rc = 1
           else:
               rc = shader["cargo_exit_code"]
           report["cargo_exit_code"] = rc
