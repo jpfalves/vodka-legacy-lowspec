@@ -5,6 +5,7 @@ on:
     branches: [experimental/lowspec-v2-090-integration]
     paths:
       - '.github/workflows/lowspec090-nomesh-probe.yml'
+      - 'tools/apply-lowspec090-mesh-shader-abi.py'
 permissions:
   contents: read
 concurrency:
@@ -47,6 +48,7 @@ jobs:
           import pathlib
           import re
           import subprocess
+          import sys
           import urllib.request
           import zipfile
 
@@ -58,7 +60,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "isolated module dependency probe only",
+              "scope": "NoMesh shader ABI and module integration typecheck; runtime callers pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -75,11 +77,23 @@ jobs:
                   target.write(chunk)
           with archive.open("rb") as f:
               assert hashlib.file_digest(f, "sha256").hexdigest() == expected, "Public archive checksum mismatch"
+          # Adapt the five mesh resource handles together with DXIL binding
+          # metadata and stage the public barycentric GS. Keep all private
+          # source in the authorized disposable checkout.
+          abi = subprocess.run([sys.executable, str(pathlib.Path.cwd() / "tools/apply-lowspec090-mesh-shader-abi.py"),
+                                "--source", str(root), "--legacy-zip", str(archive)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          if abi.returncode != 0:
+              report["shader_abi_exit_code"] = abi.returncode
+              save()
+              raise SystemExit(abi.returncode)
+          report["shader_abi"] = json.loads(abi.stdout)
+          save()
           pairs = (
               ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
               ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
           )
-          public = {}
+          public = {"crates/larp-shader/src/emit/bary_gs.rs": (root / "crates/larp-shader/src/emit/bary_gs.rs").read_text(encoding="utf-8")}
           with zipfile.ZipFile(archive) as z:
               names = set(z.namelist())
               anchor = "crates/larp-gpu/src/lib.rs"
@@ -101,47 +115,65 @@ jobs:
                   public[module] = data.decode("utf-8")
                   report["modules"].append({"path": module, "sha256": hashlib.sha256(data).hexdigest()})
           save()
-          # Never echo rustc's rendered diagnostics: they can include private source.
-          cmd = ["cargo", "check", "--locked", "-p", "larp-shader", "-p", "larp-gpu", "--lib", "--message-format=json"]
-          counts = collections.Counter()
-          module_errors = []
-          with subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, encoding="utf-8", errors="replace") as proc:
-              for line in proc.stdout:
-                  try:
-                      item = json.loads(line)
-                  except ValueError:
-                      continue
-                  if item.get("reason") != "compiler-message":
-                      continue
-                  msg = item["message"]
-                  if msg.get("level") != "error":
-                      continue
-                  code = (msg.get("code") or {}).get("code") or "uncoded"
-                  counts[code] += 1
-                  for span in msg.get("spans", []):
-                      if not span.get("is_primary"):
+          # Never echo rendered diagnostics: they can contain private source.
+          def measure(cmd):
+              counts = collections.Counter()
+              errors = []
+              tests_passed = 0
+              with subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, encoding="utf-8", errors="replace") as proc:
+                  for line in proc.stdout:
+                      summary = re.search(r"test result: ok\. (\d+) passed; 0 failed", line)
+                      if summary:
+                          tests_passed = int(summary.group(1))
+                      try:
+                          item = json.loads(line)
+                      except ValueError:
                           continue
-                      path = span.get("file_name", "").replace(chr(92), "/")
-                      match = next((p for p in public if path == p or path.endswith("/" + p)), None)
-                      if not match:
+                      if item.get("reason") != "compiler-message":
                           continue
-                      # Only identifiers already contained in the pinned public module may leave CI.
-                      symbols = sorted({s for s in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", msg.get("message", ""))
-                                        if re.search(r"\b" + re.escape(s) + r"\b", public[match])})
-                      module_errors.append({"module": match, "line": span.get("line_start"),
-                                            "code": code, "public_identifiers": symbols})
-              rc = proc.wait()
+                      msg = item["message"]
+                      if msg.get("level") != "error":
+                          continue
+                      code = (msg.get("code") or {}).get("code") or "uncoded"
+                      counts[code] += 1
+                      for span in msg.get("spans", []):
+                          if not span.get("is_primary"):
+                              continue
+                          path = span.get("file_name", "").replace(chr(92), "/")
+                          match = next((p for p in public if path == p or path.endswith("/" + p)), None)
+                          if not match:
+                              continue
+                          symbols = sorted({s for s in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", msg.get("message", ""))
+                                            if re.search(r"\b" + re.escape(s) + r"\b", public[match])})
+                          errors.append({"module": match, "line": span.get("line_start"),
+                                         "code": code, "public_identifiers": symbols})
+                  rc = proc.wait()
+              return {"cargo_exit_code": rc, "error_counts": dict(counts),
+                      "public_module_errors": errors[:200], "public_module_errors_total": len(errors),
+                      "tests_passed": tests_passed}
+
+          shader = measure(["cargo", "check", "--locked", "-p", "larp-shader", "--lib", "--message-format=json"])
+          report["shader_check"] = shader
+          save()
+          if shader["cargo_exit_code"] == 0:
+              test = measure(["cargo", "test", "--locked", "-p", "larp-shader", "--lib",
+                              "--message-format=json", "group_bytes_layout_is_consistent", "--", "--test-threads=1"])
+              report["shader_layout_test"] = test
+              save()
+              gpu = measure(["cargo", "check", "--locked", "-p", "larp-gpu", "--lib", "--message-format=json"])
+              report["gpu_check"] = gpu
+              rc = gpu["cargo_exit_code"] or test["cargo_exit_code"] or (0 if test["tests_passed"] == 1 else 1)
+          else:
+              rc = shader["cargo_exit_code"]
           report["cargo_exit_code"] = rc
-          report["error_counts"] = dict(counts)
-          report["public_module_errors"] = module_errors[:200]
-          report["public_module_errors_total"] = len(module_errors)
           report["probe_compiles"] = rc == 0
           save()
-          print(json.dumps({"cargo_exit_code": rc, "error_counts": dict(counts),
-                            "public_module_errors": len(module_errors),
+          print(json.dumps({"cargo_exit_code": rc,
+                            "shader_check": shader["error_counts"],
+                            "shader_layout_test": report.get("shader_layout_test", {}).get("tests_passed"),
+                            "gpu_check": report.get("gpu_check", {}).get("error_counts"),
                             "mesh_integrated": False, "executable_package": False}))
-          # Failure is an honest failed module typecheck; receipt still uploads.
           raise SystemExit(rc)
           '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
           python "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
