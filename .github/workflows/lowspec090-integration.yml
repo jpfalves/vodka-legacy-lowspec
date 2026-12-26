@@ -5,6 +5,7 @@ on:
     branches: [experimental/lowspec-v2-090-integration]
     paths:
       - 'tools/apply-lowspec090-budget.py'
+      - 'tools/apply-lowspec090-root-cbv.py'
       - 'tools/audit-lowspec090-conflicts.py'
       - 'experiments/lowspec-v2/lowspec_budget.rs'
       - '.github/workflows/lowspec090-integration.yml'
@@ -78,7 +79,11 @@ jobs:
         run: |
           python tools/apply-lowspec090-budget.py --source vodka-base
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Windows typecheck (budget-only base, not LowSpec V2)
+      - name: Adapt pinned Legacy root-CBV bounds into native 0.9.0
+        run: |
+          python tools/apply-lowspec090-root-cbv.py --source vodka-base > "$env:RUNNER_TEMP\lowspec090-root-cbv.json"
+          if ($LASTEXITCODE -ne 0) { throw "Native root-CBV adaptation failed." }
+      - name: Windows typecheck (budget and native root-CBV, not LowSpec V2)
         working-directory: vodka-base
         run: |
           cargo check --locked -p larp-gpu --lib --tests *> "$env:RUNNER_TEMP\lowspec-budget-check.log"
@@ -86,9 +91,9 @@ jobs:
           if ($code -ne 0) {
             $codes = Select-String -Path "$env:RUNNER_TEMP\lowspec-budget-check.log" -Pattern 'error\[E[0-9]+\]' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
             Write-Host ("Compiler error codes: " + ($codes -join ', '))
-            throw "Windows baseline typecheck failed (exit $code)."
+            throw "Windows scoped typecheck failed (exit $code)."
           }
-          Write-Host "Windows budget-only typecheck passed. No mesh integration or executable package yet."
+          Write-Host "Windows scoped typecheck passed. No mesh integration or executable package yet."
       - name: Execute embedded Windows budget regressions (not gameplay)
         working-directory: vodka-base
         run: |
@@ -119,4 +124,27 @@ jobs:
         with:
           name: lowspec090-windows-budget-test-evidence
           path: ${{ runner.temp }}/lowspec090-windows-budget-tests.json
+          if-no-files-found: error
+      - name: Run native root-CBV bounded-tail regression (not mesh or gameplay)
+        working-directory: vodka-base
+        run: |
+          $log = "$env:RUNNER_TEMP\lowspec-root-cbv-test.log"
+          cargo test --locked -p larp-gpu --lib root_cbv_declared_size_and_alignment_bound_the_copy -- --test-threads=1 *> $log
+          $code = $LASTEXITCODE
+          $summary = Select-String -Path $log -Pattern 'test result: ok\. 1 passed; 0 failed' | Select-Object -Last 1
+          if ($code -ne 0 -or $null -eq $summary) {
+            $codes = Select-String -Path $log -Pattern 'error\[E[0-9]+\]' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+            Write-Host ("Compiler error codes: " + ($codes -join ', '))
+            throw "Expected exactly one root-CBV regression to pass (exit $code)."
+          }
+          $receipt = Get-Content "$env:RUNNER_TEMP\lowspec090-root-cbv.json" -Raw | ConvertFrom-Json
+          $receipt | Add-Member -NotePropertyName tests_passed -NotePropertyValue 1
+          $receipt | Add-Member -NotePropertyName wrapper -NotePropertyValue "${{ github.sha }}"
+          $receipt | ConvertTo-Json | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\lowspec090-root-cbv.json"
+          Write-Host "Native root-CBV regression passed. Mesh caller, gameplay and executable ZIP remain pending."
+      - name: Upload native root-CBV evidence only
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowspec090-root-cbv-evidence
+          path: ${{ runner.temp }}/lowspec090-root-cbv.json
           if-no-files-found: error
