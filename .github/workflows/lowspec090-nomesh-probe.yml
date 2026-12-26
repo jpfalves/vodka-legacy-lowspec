@@ -147,6 +147,39 @@ jobs:
               raise SystemExit(core.returncode)
           report["mesh_core_stage"] = json.loads(core.stdout)
           save()
+          # Backport the real per-native-PSO first-bind guard from the public
+          # reference. Do not replace the initialized native FirstBind or
+          # introduce an unlocked/no-op stand-in.
+          first_bind_patch = pathlib.Path.cwd() / "tools/vodka092_candidate/mesh-native-pso-first-bind.patch"
+          patch = first_bind_patch.read_bytes()
+          if hashlib.sha256(patch).hexdigest() != "ff4532917396f4a262e544d2dd4e9e96a53f39acc01e72304131eff7aa493eef":
+              patch = patch.replace(b"\r\n", b"\n")
+          assert hashlib.sha256(patch).hexdigest() == "ff4532917396f4a262e544d2dd4e9e96a53f39acc01e72304131eff7aa493eef"
+          pipeline_path = root / "crates/larp-gpu/src/pipeline/host.rs"
+          native = pipeline_path.read_bytes()
+          def git_blob(data):
+              return hashlib.sha1(("blob %d" % len(data)).encode() + b"\0" + data).hexdigest()
+          if git_blob(native) != "45f3805f55433ac0776ac6c025a0c5999fafba26":
+              native = native.replace(b"\r\n", b"\n")
+          assert git_blob(native) == "45f3805f55433ac0776ac6c025a0c5999fafba26"
+          section = [part for part in re.split(rb"(?m)(?=^diff --git )", patch)
+                     if part.startswith(b"diff --git a/crates/larp-gpu/src/pipeline/host.rs b/")]
+          assert len(section) == 1
+          hunks = [h for h in re.split(rb"(?m)(?=^@@ )", section[0])[1:]
+                   if b"+pub(crate) struct FirstBindSet {" in h]
+          assert len(hunks) == 1
+          addition = b"\n".join(line[1:] for line in hunks[0].splitlines() if line.startswith(b"+") and not line.startswith(b"+++"))
+          assert addition.count(b"struct FirstBindSet {") == 1
+          assert addition.count(b"fn first_bind_set_keeps_distinct_psos_and_deduplicates_aliases(") == 1
+          assert b"struct FirstBindSet {" not in native
+          adapted = native.rstrip(b"\r\n") + b"\n\n" + addition + b"\n"
+          pipeline_path.write_bytes(adapted)
+          report["first_bind_set"] = {
+              "public_patch_sha256": hashlib.sha256(patch).hexdigest(),
+              "adapted_pipeline_host_blob": git_blob(adapted),
+              "guard_staged": True, "full_pipeline_wiring": False,
+          }
+          save()
           pairs = (
               ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
               ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
@@ -226,6 +259,7 @@ jobs:
                   "crates/larp-gpu/src/shader.rs", "crates/larp-gpu/src/lib.rs",
                   "crates/larp-gpu/src/cardmem.rs", "crates/larp-gpu/src/descriptor/stage.rs",
                   "crates/larp-gpu/src/resource.rs", "crates/larp-gpu/src/pipeline.rs",
+                  "crates/larp-gpu/src/pipeline/host.rs",
                   "crates/larp-shader/src/lib.rs", "crates/larp-shader/src/emit/mod.rs",
               ):
                   if prefix + known in names:
@@ -300,7 +334,8 @@ jobs:
                   record_tests = {}
                   for case in ("wide_fast_cap_preserves_all_groups_and_does_not_extend_coverage",
                                "wide_fast_allocation_preserves_coverage_at_capacity_boundaries",
-                               "prep_root_replay_across_pipeline_switches"):
+                               "prep_root_replay_across_pipeline_switches",
+                               "first_bind_set_keeps_distinct_psos_and_deduplicates_aliases"):
                       record_tests[case] = measure(["cargo", "test", "--locked", "-p", "larp-gpu", "--lib",
                                                     "--message-format=json", case, "--", "--test-threads=1"])
                   report["gpu_record_tests"] = record_tests
