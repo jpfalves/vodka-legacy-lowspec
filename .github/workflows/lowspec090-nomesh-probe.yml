@@ -9,6 +9,7 @@ on:
       - 'tools/apply-lowspec090-mesh-wave.py'
       - 'tools/lowspec090-mesh-wave.rs'
       - 'tools/apply-lowspec090-mesh-scopes.py'
+      - 'tools/apply-lowspec090-mesh-core.py'
 permissions:
   contents: read
 concurrency:
@@ -63,7 +64,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "NoMesh compute/index/vertex translation scopes and packing; lowering callers pending",
+              "scope": "NoMesh compute/index/vertex lowerer operations and routing; stage conversion pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -138,6 +139,14 @@ jobs:
               raise SystemExit(scopes.returncode)
           report["mesh_scope_stage"] = json.loads(scopes.stdout)
           save()
+          core = subprocess.run([sys.executable, str(pathlib.Path.cwd() / "tools/apply-lowspec090-mesh-core.py"),
+                                 "--source", str(root)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          if core.returncode != 0:
+              report["mesh_core_stage_exit_code"] = core.returncode
+              save()
+              raise SystemExit(core.returncode)
+          report["mesh_core_stage"] = json.loads(core.stdout)
+          save()
           pairs = (
               ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
               ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
@@ -201,13 +210,27 @@ jobs:
               # GPU references the public shader output ABI type. Export the
               # real type; do not introduce a parallel or placeholder ABI.
               upstream = z.read(prefix + shader_parent)
-              assert re.search(rb"\bpub\s+use\s+mesh_emu::\{[^}]*\bMeshEmu\b[^}]*\}", upstream), "Public MeshEmu export missing"
+              upstream_exports = re.search(rb"\bpub\s+use\s+mesh_emu::\{([^}]*)\}", upstream)
+              assert upstream_exports, "Public mesh ABI export missing"
+              for symbol in (b"MeshEmu", b"MeshOutput", b"INDIRECT_SLOT_MAP_FLAG"):
+                  assert re.search(rb"\b" + symbol + rb"\b", upstream_exports.group(1)), "Public mesh ABI symbol missing"
               parent = root / shader_parent
               before = parent.read_bytes()
               assert not re.search(rb"\bpub\s+use\s+mesh_emu::[^;]*\bMeshEmu\b", before), "Existing MeshEmu export"
-              parent.write_bytes(before.rstrip(b"\r\n") + b"\npub use mesh_emu::MeshEmu;\n")
+              parent.write_bytes(before.rstrip(b"\r\n") + b"\npub use mesh_emu::{MeshEmu, MeshOutput, INDIRECT_SLOT_MAP_FLAG};\n")
               report["mesh_emu_export"] = True
           save()
+          # For the adapted native lowerer, recognize only selected public
+          # Legacy mesh identifiers, never raw diagnostics or source snippets.
+          public["crates/larp-shader/src/emit/lower.rs"] = (
+              "mesh_emu MeshEmuState MeshEmuVals VsState MeshOutputMask UnpackOutput "
+              "compact_mesh_group_bytes corner_index_mask INDIRECT_SLOT_MAP_FLAG OutputSource "
+              "mesh_emu_init mesh_vs_init store_vs_outputs mesh_emu_vals mesh_ib_first_vertex "
+              "mesh_ib_store mesh_emu_prologue mesh_emu_clear_record combine_guards "
+              "emit_indices_emu store_mesh_emu_outputs emu_srv_handle emu_srv1_handle "
+              "emu_uav_handle emu_uav1_handle emu_cbv_handle is_mesh mesh_thread "
+              "MESH_VS_INDEXED MESH_FUSED_INDEX MESH_INDEX_ONLY MESH_DEPTH_PACK MESH_OUTPUT_MASK"
+          )
           # Never echo rendered diagnostics: they can contain private source.
           def measure(cmd):
               counts = collections.Counter()
