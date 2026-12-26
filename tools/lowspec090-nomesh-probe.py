@@ -1,4 +1,5 @@
 import collections
+import gzip
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import textwrap
 import urllib.request
 import zipfile
 
@@ -141,6 +143,180 @@ report["first_bind_set"] = {
     "guard_staged": True, "full_pipeline_wiring": False,
 }
 save()
+
+
+def replace_once(data, before, after, label):
+    if data.count(before) != 1:
+        raise RuntimeError("Missing or ambiguous integration point: " + label)
+    return data.replace(before, after, 1)
+
+
+def stage_mesh_cache():
+    # Apply only the codec and its regression to the matching preimage.
+    # In particular, do not change the native cache keys or translation policy.
+    path = "crates/larp-gpu/src/shader_cache.rs"
+    dest = root / path
+    data = dest.read_bytes().replace(b"\r\n", b"\n")
+    assert git_blob(data) == "fb3c246b61c2bf52c4dfc5832efff640cbd3ab3b"
+    folder = pathlib.Path("tools/vodka092_candidate")
+    packed = b"".join((folder / f"legacy-overlay.patch.gz.{i:02}").read_bytes() for i in range(13))
+    assert hashlib.sha256(packed).hexdigest() == "12544aea7f655f6275cbeb43bd6f0dc24921d2be5f392efe9a0864956c21181c"
+    overlay = gzip.decompress(packed)
+    assert hashlib.sha256(overlay).hexdigest() == "8c42606e4a0e7fd97db903914c4a2d73bed21c91eb654d3b8866f75d8fbeb1e8"
+    sections = [s for s in re.split(rb"(?m)(?=^diff --git )", overlay)
+                if s.startswith(b"diff --git a/" + path.encode() + b" b/")]
+    assert len(sections) == 1
+    wanted = {13, 1053, 1121, 1194, 1262, 1329, 1396, 1515, 1835}
+    for hunk in re.split(rb"(?m)(?=^@@ )", sections[0])[1:]:
+        start = int(re.match(rb"@@ -(\d+)", hunk)[1])
+        if start not in wanted:
+            continue
+        lines = hunk.splitlines(keepends=True)[1:]
+        before = b"".join(line[1:] for line in lines if line[:1] in (b" ", b"-"))
+        after = b"".join(line[1:] for line in lines if line[:1] in (b" ", b"+"))
+        data = replace_once(data, before, after, "cache " + str(start))
+        wanted.remove(start)
+    assert not wanted and b"fn mesh_metadata_uses_a_separate_authenticated_format(" in data
+    dest.write_bytes(data)
+    return {"staged": True, "native": "VSH5", "mesh": "VSH6", "adapted_blob": git_blob(data)}
+
+
+def stage_mesh_host(reference, method):
+    dest = root / "crates/larp-gpu/src/host.rs"
+    raw = dest.read_bytes().replace(b"\r\n", b"\n")
+    # Measured native host after the three pinned UAV and tracing methods.
+    assert git_blob(raw) == "19eb03945aed20702c50b103e11e8af0a7308cd4"
+
+    def insert(anchor, code, label, *, before=False):
+        nonlocal raw
+        block = code.encode()
+        raw = replace_once(raw, anchor, block + anchor if before else anchor + block, label)
+
+    # Copy the final implementations including the owner-aware HWM readback,
+    # deferred OM changes, batch accounting and transitions back to COMMON.
+    methods = ("mesh_emu_defer_om", "mesh_emu_push", "mesh_emu_flush_gen", "flush_mesh_emu",
+               "mesh_batch_states", "mesh_emu_take_arena", "mesh_emu_take_hwm",
+               "mesh_emu_take_indirect", "mesh_emu_take_slot_map", "mesh_emu_take_compact",
+               "mesh_emu_common", "release_mesh_hwm_copy")
+    bodies = []
+    for name in methods:
+        block = method(reference, name)
+        if not block or impl_at(reference, block[0]).strip() != b"impl HostList {" or method(raw, name):
+            raise RuntimeError("Unverified HostList method: " + name)
+        bodies.append(reference[block[0]:block[3]])
+    host_impl = b"impl HostList {\n"
+    raw = replace_once(raw, host_impl, host_impl + b"\n\n".join(bodies) + b"\n\n", "HostList impl")
+    insert(b"pub(crate) struct HostList {\n", """    close_trace: Mutex<(u64, std::collections::VecDeque<(u64, String)>)>,
+    mesh_emu_holding: std::sync::atomic::AtomicBool,
+    mesh_emu_used: std::sync::atomic::AtomicBool,
+    mesh_emu_hwm_copy: std::sync::atomic::AtomicU8,
+    mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
+""", "recording fields")
+    insert(b"Ok(HostList {\n", """                close_trace: Mutex::default(),
+                mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_hwm_copy: std::sync::atomic::AtomicU8::new(u8::MAX),
+                mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
+""", "recording initializer")
+    # Derive the types from the same version as the methods. Require the
+    # native exhaustive clear pattern to account for each new field.
+    fields = ("arena_srv", "arena_ind_arg", "arena_idx", "arena_cursor", "hwm_uav",
+              "ind_arg", "map_srv", "compact_read", "batch", "batch_mask", "om_tail")
+    definitions, bindings, resets = [], [], []
+    for key in fields:
+        field = "mesh_emu_" + key
+        declaration = re.findall(rb"(?m)^    " + field.encode() + rb":[^\n]+,$", reference)
+        if len(declaration) != 1:
+            raise RuntimeError("Unverified Deferred field: " + field)
+        definitions.append(declaration[0].decode() + "\n")
+        bindings.append(f"            {field},\n")
+        if key in ("batch", "om_tail"):
+            resets.append(f"        {field}.clear();\n")
+        else:
+            value = "false" if key == "hwm_uav" else "0"
+            resets.append(f"        *{field} = {value};\n")
+    insert(b"struct Deferred {\n", "".join(definitions), "deferred fields")
+    insert(b"        let Deferred {\n", "".join(bindings), "deferred bindings")
+    start = raw.index(b"        let Deferred {\n")
+    end = raw.index(b"} = self;\n", start, start + 2200) + len(b"} = self;\n")
+    raw = raw[:end] + "".join(resets).encode() + raw[end:]
+    insert(b"    fn prepare_close(&self) {\n        self.flush_pending_barriers();\n",
+           "        self.flush_mesh_emu();\n        self.mesh_emu_common();\n", "close ordering")
+    insert(b"        if let Err(e) = unsafe { self.list.Close() } {\n", """            let trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, op) in &trace.1 {
+                tracing::error!(list = self.id(), event = *index, operation = %op, "close trace");
+            }
+            drop(trace);
+""", "failed close")
+    insert(b"impl Drop for HostList {\n    fn drop(&mut self) {\n        self.finish_pending_close();\n",
+           "        self.release_mesh_hwm_copy();\n", "release on drop")
+    insert(b"        self._alive.used();\n        self.id.store(fresh_id(), Ordering::Relaxed);\n", """        self.release_mesh_hwm_copy();
+        if Self::close_trace_enabled() {
+            *self.close_trace.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        }
+        self.mesh_emu_used.store(false, Ordering::Relaxed);
+        self.mesh_emu_holding.store(false, Ordering::Relaxed);
+        self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
+""", "release before recording ID changes", before=True)
+
+    # Serialize shared arenas across queues and identify each copy by the
+    # recording and the queue that owns its fence, including synchronous runs.
+    insert(b"pub(crate) struct Host {\n", "    mesh_emu_fence: [std::sync::atomic::AtomicU64; 2],\n", "mesh fences")
+    insert(b"            signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],\n",
+           "            mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],\n", "fence init")
+    insert(b"            crate::submitzones::to(crate::submitzones::Place::Execute);\n", """            let mesh_emu_used = runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed));
+            if mesh_emu_used {
+                let other = crate::queues::other(queue);
+                self.order(queue, self.mesh_emu_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
+            }
+""", "wait on shared arena", before=True)
+    ownership = """            if let Some(bufs) = crate::mesh_emu::buffers() {
+                for run in runs {
+                    let slot = run.mesh_emu_hwm_copy.load(Ordering::Relaxed);
+                    if slot != u8::MAX {
+                        bufs.mark_hwm_copied(slot, run.id(), queue, fence);
+                    }
+                }
+                bufs.poll_hwm(|owner_queue| self.completed_fence(owner_queue));
+            }
+"""
+    insert(b"            self.card_sent_at(queue, fence);\n", """            if mesh_emu_used {
+                self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
+""" + textwrap.indent(ownership, "    ") + "            }\n", "async readback", before=True)
+    insert(b"        submitting(3, runs.len());\n", """        if runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed)) {
+            let queue = crate::queues::GRAPHICS;
+            let fence = self.signalled[queue].load(Ordering::Acquire);
+""" + ownership + "        }\n", "sync readback", before=True)
+    insert(b"            self.adaptive_wait_us += h_us[HITCH_ADAPTIVE_WAIT];\n",
+           "            crate::benchmark::record(hwnd.0 as usize, now, now.saturating_duration_since(before), h_us);\n",
+           "native frame counters")
+    raw += b"""
+#[cfg(test)]
+#[test]
+fn lowspec_mesh_deferred_fresh_after_clear() {
+    let mut d = Deferred::default();
+    d.mesh_emu_arena_srv = 3;
+    d.mesh_emu_arena_ind_arg = 2;
+    d.mesh_emu_arena_idx = 1;
+    d.mesh_emu_arena_cursor = 4096;
+    d.mesh_emu_hwm_uav = true;
+    d.mesh_emu_ind_arg = 1 << 63;
+    d.mesh_emu_map_srv = 8;
+    d.mesh_emu_compact_read = 32;
+    d.mesh_emu_batch_mask = 1 << 63;
+    d.mesh_emu_om_tail.push(crate::mesh_emu::OmChange::StencilRef(7));
+    let _ = d.clear();
+    assert_eq!(d.mesh_emu_arena_srv | d.mesh_emu_arena_ind_arg, 0);
+    assert_eq!((d.mesh_emu_arena_idx, d.mesh_emu_arena_cursor), (0, 0));
+    assert!(!d.mesh_emu_hwm_uav);
+    assert_eq!(d.mesh_emu_ind_arg | d.mesh_emu_map_srv | d.mesh_emu_compact_read | d.mesh_emu_batch_mask, 0);
+    assert!(d.mesh_emu_batch.is_empty() && d.mesh_emu_om_tail.is_empty());
+}
+"""
+    dest.write_bytes(raw)
+    return {"staged": True, "methods": list(methods), "adapted_blob": git_blob(raw)}
+
+
 pairs = (
     ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
     ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
@@ -256,39 +432,10 @@ with zipfile.ZipFile(archive) as z:
     report["immediate_uav_barrier"] = port_gpu_method("uav_buffer_now")
     report["mesh_close_trace"] = port_gpu_method("trace_close")
     report["mesh_close_trace_enabled"] = port_gpu_method("close_trace_enabled")
-    # Cache safety: only initialize a native cache entry with None if the
-    # pinned Legacy decoder itself represents that exact path as non-mesh.
-    # Otherwise retain the compiler error until real mesh cache identity
-    # and serialization are ported; never silently discard mesh metadata.
-    cache_rel = "crates/larp-gpu/src/shader_cache.rs"
-    cache_path = root / cache_rel
-    raw = cache_path.read_bytes().replace(b"\r\n", b"\n")
-    reference = z.read(prefix + cache_rel).replace(b"\r\n", b"\n")
-    def decode_region(data):
-        declarations = list(re.finditer(rb"(?m)^fn decode\s*\(", data))
-        if len(declarations) != 1:
-            return None
-        start = declarations[0].start()
-        end = re.search(rb"(?m)^\}[ \t]*$", data[start:])
-        return (start, start + end.end()) if end else None
-    nr, pr = decode_region(raw), decode_region(reference)
-    report["mesh_cache_metadata"] = {"staged": False}
-    if nr and pr:
-        original = raw[nr[0]:nr[1]]
-        verified = reference[pr[0]:pr[1]]
-        literal = rb"(?m)(\bHostShader\s*\{\n)([ \t]+)(stage\s*[:,])"
-        if (len(re.findall(literal, original)) == 1
-                and re.search(rb"\bmesh_emu\s*:\s*None\b", verified)
-                and not re.search(rb"\bmesh_emu\s*:", original)):
-            replacement = re.sub(literal, lambda m: m[1] + m[2] + b"mesh_emu: None,\n" + m[2] + m[3], original, count=1)
-            result = raw[:nr[0]] + replacement + raw[nr[1]:]
-            cache_path.write_bytes(result)
-            report["mesh_cache_metadata"] = {"staged": True, "reference_decoder_is_nonmesh": True,
-                                             "adapted_blob": git_blob(result)}
-        else:
-            report["mesh_cache_metadata"] = {"staged": False,
-                "reference_has_mesh_field": bool(re.search(rb"\bmesh_emu\b", verified)),
-                "reference_nonmesh_literal": bool(re.search(rb"\bmesh_emu\s*:\s*None\b", verified))}
+    report["mesh_cache_metadata"] = stage_mesh_cache()
+    reference_host = z.read(prefix + "crates/larp-gpu/src/host.rs").replace(b"\r\n", b"\n")
+    report["mesh_recording"] = stage_mesh_host(reference_host, method)
+    save()
     # The actual layout regressions also require the public DXIL
     # output-store inspection method. Locate its pinned implementation
     # and add it to the same native impl, never weakening the assertions.
@@ -443,13 +590,43 @@ with zipfile.ZipFile(archive) as z:
     upstream = z.read(prefix + shader_parent)
     upstream_exports = re.search(rb"\bpub\s+use\s+mesh_emu::\{([^}]*)\}", upstream)
     assert upstream_exports, "Public mesh ABI export missing"
-    for symbol in (b"MeshEmu", b"MeshOutput", b"INDIRECT_SLOT_MAP_FLAG"):
+    symbols = (b"MeshEmu", b"MeshOutput", b"INDIRECT_SLOT_MAP_FLAG", b"mesh_position_guard_enabled",
+               b"unpack_vertex_shader", b"unpack_vertex_shader_indexed")
+    for symbol in symbols:
         assert re.search(rb"\b" + symbol + rb"\b", upstream_exports.group(1)), "Public mesh ABI symbol missing"
     parent = root / shader_parent
     before = parent.read_bytes()
     assert not re.search(rb"\bpub\s+use\s+mesh_emu::[^;]*\bMeshEmu\b", before), "Existing MeshEmu export"
-    parent.write_bytes(before.rstrip(b"\r\n") + b"\npub use mesh_emu::{MeshEmu, MeshOutput, INDIRECT_SLOT_MAP_FLAG};\n")
+    exports = b"pub use mesh_emu::{" + b", ".join(symbols) + b"};\n"
+    if not re.search(rb"\bpub use shader::[^;]*\bMESH_EMU_SPACE\b", before):
+        assert re.search(rb"\bpub use shader::[^;]*\bMESH_EMU_SPACE\b", upstream)
+        exports += b"pub use shader::MESH_EMU_SPACE;\n"
+    parent.write_bytes(before.rstrip(b"\r\n") + b"\n" + exports)
     report["mesh_emu_export"] = True
+
+    # The older host's last timer is adaptive wait. Pass its actual array
+    # to record() so the compiler enforces the width, without a phantom timer.
+    bench = root / "crates/larp-gpu/src/benchmark.rs"
+    data = replace_once(bench.read_bytes(), b"crate::host::HITCH_FG_PRESENT + 1",
+                        b"crate::host::HITCH_ADAPTIVE_WAIT + 1", "benchmark length")
+    bench.write_bytes(data)
+    report["benchmark_native_blob"] = git_blob(data)
+
+    # Only the three non-mesh test fixtures still lack the ABI field.
+    # Production decoding above uses the actual serialized layout.
+    fixtures = {"pipeline.rs": "host_shader", "pipeline/host.rs": "binding_stage",
+                "shader_replace.rs": "a_typed_uav_binds_only_at_a_declared_table_uav"}
+    for path, name in fixtures.items():
+        target = root / "crates/larp-gpu/src" / path
+        data = target.read_bytes().replace(b"\r\n", b"\n")
+        matches = list(re.finditer(rb"\bHostShader\s*\{\n([ \t]+)(?=stage\s*:)", data))
+        assert len(matches) == 1, "Ambiguous non-mesh fixture: " + name
+        m = matches[0]
+        previous = data[:m.start()]
+        assert b"#[cfg(test)]" in previous
+        assert re.findall(rb"\bfn\s+(\w+)\s*\(", previous)[-1] == name.encode()
+        target.write_bytes(data[:m.end()] + b"mesh_emu: None,\n" + m[1] + data[m.end():])
+    report["nonmesh_test_fixtures"] = list(fixtures.values())
     # Recognize symbols only from pinned public counterparts.
     # No private source or rendered compiler message is exported.
     for known in (
@@ -558,9 +735,22 @@ if shader["cargo_exit_code"] == 0:
         for case in ("wide_fast_cap_preserves_all_groups_and_does_not_extend_coverage",
                      "wide_fast_allocation_preserves_coverage_at_capacity_boundaries",
                      "prep_root_replay_across_pipeline_switches",
-                     "first_bind_set_keeps_distinct_psos_and_deduplicates_aliases"):
+                     "first_bind_set_keeps_distinct_psos_and_deduplicates_aliases",
+                     "mesh_metadata_uses_a_separate_authenticated_format",
+                     "a_shader_with_promoted_bindings_round_trips",
+                     "lowspec_mesh_deferred_fresh_after_clear",
+                     "mesh_flush_reason_is_exclusive_and_preserves_original_trigger",
+                     "om_change_laziness_and_inline_spill_preserve_order",
+                     "hwm_only_for_actual_fast_indirect_preparations",
+                     "two_recorded_but_unsent_copies_cannot_share_a_destination",
+                     "waits_for_actual_queue_and_rejects_device_removed",
+                     "duplicate_list_receipt_preserves_last_signal"):
             record_tests[case] = measure(["cargo", "test", "--locked", "-p", "larp-gpu", "--lib",
                                           "--message-format=json", case, "--", "--test-threads=1"])
+            # All filters compile the same test binary. A compiler failure
+            # is fatal for the suite. Runtime failures still run every case.
+            if record_tests[case]["error_counts"]:
+                break
         report["gpu_record_tests"] = record_tests
         save()
     rc = gpu["cargo_exit_code"] or test["cargo_exit_code"] or (0 if test["tests_passed"] == 1 else 1)
@@ -588,7 +778,11 @@ print(json.dumps({"shader_finalization": report.get("shader_finalization"),
                   "immediate_uav_barrier": report.get("immediate_uav_barrier"),
                   "mesh_close_trace": report.get("mesh_close_trace"),
                   "mesh_close_trace_enabled": report.get("mesh_close_trace_enabled"),
-                  "mesh_cache_metadata": report.get("mesh_cache_metadata")}))
+                  "mesh_cache_metadata": report.get("mesh_cache_metadata"),
+                  "mesh_recording": report.get("mesh_recording"),
+                  "benchmark_native_blob": report.get("benchmark_native_blob")}))
+for case, result in report.get("gpu_record_tests", {}).items():
+    print(json.dumps({"phase": "gpu_record_tests", "case": case, **result}))
 for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
     result = report.get(phase)
     if result is not None:
