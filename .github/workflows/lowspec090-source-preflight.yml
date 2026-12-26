@@ -1,0 +1,47 @@
+name: LowSpec V2 0.9.0 source preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [experimental/lowspec-v2-090]
+    paths:
+      - 'tools/prepare-lowspec090.py'
+      - 'tools/test-prepare-lowspec090.py'
+      - '.github/workflows/lowspec090-source-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Portable tests (synthetic Git repositories)
+        run: python3 tools/test-prepare-lowspec090.py
+      - name: Check private source credentials
+        env:
+          VODKA_SOURCE_READ_TOKEN: ${{ secrets.VODKA_SOURCE_READ_TOKEN }}
+        run: |
+          if [ -z "$VODKA_SOURCE_READ_TOKEN" ]; then
+            echo '::error::Configure VODKA_SOURCE_READ_TOKEN with read-only access to the authorized jpfalves/vodka-source repository.'
+            exit 1
+          fi
+      - name: Check out authorized source with original history
+        uses: actions/checkout@v4
+        with:
+          repository: jpfalves/vodka-source
+          ref: e71f45ab581e2a6e4562e3dd4413ee72a29add5b
+          token: ${{ secrets.VODKA_SOURCE_READ_TOKEN }}
+          path: vodka-base
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconstruct Legacy port candidate (conflicts stop the job)
+        run: python3 tools/prepare-lowspec090.py --vodka vodka-base --out vodka-candidate-090 --report lowspec090-source-report.json
+      - name: Upload source identity and conflict report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowspec090-source-preflight-report
+          path: lowspec090-source-report.json
+          if-no-files-found: warn
