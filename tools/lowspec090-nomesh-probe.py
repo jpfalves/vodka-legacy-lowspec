@@ -176,31 +176,23 @@ with zipfile.ZipFile(archive) as z:
     nf = method(native_shader, "finish")
     pf = method(legacy_shader, "finish")
     pm = method(legacy_shader, "finish_module")
-    if nf and pf and pm and not method(native_shader, "finish_module"):
-        nbody = native_shader[nf[1]:nf[2]]
-        pbody = legacy_shader[pf[1]:pf[2]]
-        mbody = legacy_shader[pm[1]:pm[2]]
-        # The native finish method ends by serializing a local
-        # module. Verify the public wrapper invokes the same
-        # serializer and the split method returns that module.
-        tail = re.search(rb"(?m)^([ \t]*)([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\(&([A-Za-z_]\w*)\)[ \t]*\n?\s*\Z", nbody)
-        native_header = native_shader[nf[0]:nf[1]]
-        module_header = legacy_shader[pm[0]:pm[1]]
-        # Use the native serializer verbatim, not the public serializer
-        # (the two releases do not necessarily share its name).
-        header_ok = bool(re.search(rb"fn finish_module\s*\(\s*(?:mut )?self\s*\)\s*->", module_header))
-        native_header_ok = bool(re.search(rb"fn finish\s*\(\s*(?:mut )?self\s*\)\s*->\s*Vec<u8>", native_header))
-        if tail and header_ok and native_header_ok:
-            module_body = nbody[:tail.start()] + tail[1] + tail[3] + b"\n"
-            module_method = module_header + module_body + native_shader[nf[2]:nf[3]]
-            wrapper = native_header + tail[1] + b"let module = self.finish_module();\n" + tail[1] + tail[2] + b"(&module)\n" + native_shader[nf[2]:nf[3]]
-            result = native_shader[:nf[0]] + module_method + b"\n\n" + wrapper + native_shader[nf[3]:]
-            shader_path.write_bytes(result)
-            report["shader_finalization"] = {"split_staged": True, "adapted_blob": git_blob(result)}
-        else:
-            report["shader_finalization"] = {"split_staged": False, "reason": "serialization_boundary_mismatch", "native_tail": bool(tail), "module_header": header_ok, "native_header": native_header_ok, "public_wrapper_calls_split": b"finish_module(" in pbody}
+    if nf and pm and not method(native_shader, "finish_module"):
+        # The native finish() returns the DXIL container, while the public
+        # regression helper exposes an intermediate module. They are
+        # different types. Port the actual verified test helper verbatim,
+        # not a type cast or a split of the native container serializer.
+        helper = legacy_shader[pm[0]:pm[3]]
+        assert b"fn finish_module(" in helper
+        assert b"todo!" not in helper and b"unimplemented!" not in helper
+        result = native_shader[:nf[3]] + b"\n\n    #[cfg(test)]\n" + helper + native_shader[nf[3]:]
+        assert result[nf[0]:nf[3]] == native_shader[nf[0]:nf[3]]
+        shader_path.write_bytes(result)
+        report["shader_finalization"] = {"public_test_helper_staged": True,
+                                         "native_finish_preserved": True,
+                                         "public_helper_sha256": hashlib.sha256(helper).hexdigest(),
+                                         "adapted_blob": git_blob(result)}
     else:
-        report["shader_finalization"] = {"split_staged": False, "reason": "method_anchor_mismatch"}
+        report["shader_finalization"] = {"public_test_helper_staged": False, "reason": "method_anchor_mismatch"}
     # Fix the missing HostShader field on the native DXIL-only
     # replacement path. It cannot synthesize mesh output metadata:
     # require the public reference to declare this exact None.
