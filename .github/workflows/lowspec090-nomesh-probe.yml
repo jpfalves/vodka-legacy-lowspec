@@ -1,0 +1,155 @@
+name: LowSpec V2 NoMesh integration probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [experimental/lowspec-v2-090-integration]
+    paths:
+      - '.github/workflows/lowspec090-nomesh-probe.yml'
+permissions:
+  contents: read
+concurrency:
+  group: lowspec090-nomesh-probe-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows-nomesh-dependencies:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: jpfalves/vodka-source
+          ref: e71f45ab581e2a6e4562e3dd4413ee72a29add5b
+          token: ${{ secrets.VODKA_SOURCE_READONLY_KEY }}
+          path: vodka-base
+          persist-credentials: false
+      - name: Apply already validated runtime prerequisites
+        run: |
+          foreach ($stage in @('budget','root-cbv','root-srv','promoted-root')) {
+            python "tools/apply-lowspec090-$stage.py" --source vodka-base
+            if ($LASTEXITCODE -ne 0) { throw "Pinned runtime prerequisite failed: $stage." }
+          }
+      - name: Stage pinned public NoMesh modules and measure compiler dependencies
+        run: |
+          $env:LOWSPEC_PROBE_ROOT = (Resolve-Path 'vodka-base').Path
+          $env:LOWSPEC_PROBE_REPORT = Join-Path $env:RUNNER_TEMP 'lowspec090-nomesh-probe.json'
+          $env:LOWSPEC_WRAPPER_SHA = '${{ github.sha }}'
+          @'
+          import collections
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import urllib.request
+          import zipfile
+
+          root = pathlib.Path(os.environ["LOWSPEC_PROBE_ROOT"])
+          report_path = pathlib.Path(os.environ["LOWSPEC_PROBE_REPORT"])
+          base = "e71f45ab581e2a6e4562e3dd4413ee72a29add5b"
+          legacy = "999b5fc01317b5707a6a39b80f1923bd3f9de746"
+          expected = "e89ff4acd5aa9f2ef1ec01fa97a94baba40411dbb10c20211395bb3898006fc4"
+          report = {
+              "base": base, "legacy_wrapper": legacy,
+              "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
+              "scope": "isolated module dependency probe only",
+              "archive_sha256": expected,
+              "modules": [],
+              "mesh_integrated": False, "gameplay_verified": False,
+              "executable_package": False, "final_v2": False,
+          }
+          def save():
+              report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          save()
+          assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == base
+          archive = report_path.parent / "legacy092a-public-source.zip"
+          url = "https://github.com/cgz12345/vodka-legacy/releases/download/v0.9.2-a/vodka-legacy-v0.9.2-a-source.zip"
+          with urllib.request.urlopen(url, timeout=90) as response, archive.open("wb") as target:
+              while chunk := response.read(1024 * 1024):
+                  target.write(chunk)
+          with archive.open("rb") as f:
+              assert hashlib.file_digest(f, "sha256").hexdigest() == expected, "Public archive checksum mismatch"
+          pairs = (
+              ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
+              ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
+          )
+          public = {}
+          with zipfile.ZipFile(archive) as z:
+              names = set(z.namelist())
+              anchor = "crates/larp-gpu/src/lib.rs"
+              roots = [n[:-len(anchor)] for n in names if n.endswith(anchor)]
+              assert len(roots) == 1, "Ambiguous archive root"
+              prefix = roots[0]
+              for module, parent in pairs:
+                  assert prefix + module in names and prefix + parent in names, "Missing public mesh module"
+                  dest = root / module
+                  assert not dest.exists(), "Unexpected native mesh module; manual review required"
+                  before = (root / parent).read_bytes()
+                  decl = rb"(?m)^[ \t]*(?:pub(?:\([^\n)]*\))?[ \t]+)?mod[ \t]+mesh_emu[ \t]*;[ \t]*\r?$"
+                  assert not re.search(decl, before), "Existing declaration requires manual review"
+                  declarations = re.findall(decl, z.read(prefix + parent))
+                  assert len(declarations) == 1, "Public mesh declaration missing or ambiguous"
+                  data = z.read(prefix + module)
+                  dest.write_bytes(data)
+                  (root / parent).write_bytes(before.rstrip(b"\r\n") + b"\n" + declarations[0].strip() + b"\n")
+                  public[module] = data.decode("utf-8")
+                  report["modules"].append({"path": module, "sha256": hashlib.sha256(data).hexdigest()})
+          save()
+          # Never echo rustc's rendered diagnostics: they can include private source.
+          cmd = ["cargo", "check", "--locked", "-p", "larp-shader", "-p", "larp-gpu", "--lib", "--message-format=json"]
+          counts = collections.Counter()
+          module_errors = []
+          with subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", errors="replace") as proc:
+              for line in proc.stdout:
+                  try:
+                      item = json.loads(line)
+                  except ValueError:
+                      continue
+                  if item.get("reason") != "compiler-message":
+                      continue
+                  msg = item["message"]
+                  if msg.get("level") != "error":
+                      continue
+                  code = (msg.get("code") or {}).get("code") or "uncoded"
+                  counts[code] += 1
+                  for span in msg.get("spans", []):
+                      if not span.get("is_primary"):
+                          continue
+                      path = span.get("file_name", "").replace(chr(92), "/")
+                      match = next((p for p in public if path == p or path.endswith("/" + p)), None)
+                      if not match:
+                          continue
+                      # Only identifiers already contained in the pinned public module may leave CI.
+                      symbols = sorted({s for s in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", msg.get("message", ""))
+                                        if re.search(r"\b" + re.escape(s) + r"\b", public[match])})
+                      module_errors.append({"module": match, "line": span.get("line_start"),
+                                            "code": code, "public_identifiers": symbols})
+              rc = proc.wait()
+          report["cargo_exit_code"] = rc
+          report["error_counts"] = dict(counts)
+          report["public_module_errors"] = module_errors[:200]
+          report["public_module_errors_total"] = len(module_errors)
+          report["probe_compiles"] = rc == 0
+          save()
+          print(json.dumps({"cargo_exit_code": rc, "error_counts": dict(counts),
+                            "public_module_errors": len(module_errors),
+                            "mesh_integrated": False, "executable_package": False}))
+          # Failure is an honest failed module typecheck; receipt still uploads.
+          raise SystemExit(rc)
+          '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
+          python "$env:RUNNER_TEMP/lowspec090-nomesh-probe.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload sanitized dependency receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowspec090-nomesh-dependency-evidence
+          path: ${{ runner.temp }}/lowspec090-nomesh-probe.json
+          if-no-files-found: warn
