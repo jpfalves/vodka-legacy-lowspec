@@ -10,6 +10,7 @@ on:
       - 'tools/lowspec090-mesh-wave.rs'
       - 'tools/apply-lowspec090-mesh-scopes.py'
       - 'tools/apply-lowspec090-mesh-core.py'
+      - 'tools/apply-lowspec090-mesh-conversion.py'
 permissions:
   contents: read
 concurrency:
@@ -64,7 +65,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "NoMesh compute/index/vertex lowerer operations and routing; stage conversion pending",
+              "scope": "NoMesh scoped stage conversion and real mesh result propagation; finalization/runtime pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -146,6 +147,14 @@ jobs:
               save()
               raise SystemExit(core.returncode)
           report["mesh_core_stage"] = json.loads(core.stdout)
+          save()
+          convert = subprocess.run([sys.executable, str(pathlib.Path.cwd() / "tools/apply-lowspec090-mesh-conversion.py"),
+                                    "--source", str(root)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          if convert.returncode != 0:
+              report["mesh_conversion_stage_exit_code"] = convert.returncode
+              save()
+              raise SystemExit(convert.returncode)
+          report["mesh_conversion_stage"] = json.loads(convert.stdout)
           save()
           # Backport the real per-native-PSO first-bind guard from the public
           # reference. Do not replace the initialized native FirstBind or
@@ -276,6 +285,11 @@ jobs:
               "emu_uav_handle emu_uav1_handle emu_cbv_handle is_mesh mesh_thread "
               "MESH_VS_INDEXED MESH_FUSED_INDEX MESH_INDEX_ONLY MESH_DEPTH_PACK MESH_OUTPUT_MASK"
           )
+          public["crates/larp-shader/src/emit/shader.rs"] = (
+              "vertex_lanes refused vertex_refusal uses_lds wave32_on_64 wave_ballot wave32_op "
+              "raw_op physical_half upper_half dxil_wave_size finish_module host_threads record recording"
+          )
+          public["crates/larp-shader/src/emit/mod.rs"] = "HostShader MeshEmu MeshOutput mesh_emu"
           # Never echo rendered diagnostics: they can contain private source.
           def measure(cmd):
               counts = collections.Counter()
