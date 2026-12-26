@@ -8,6 +8,7 @@ on:
       - 'tools/apply-lowspec090-mesh-shader-abi.py'
       - 'tools/apply-lowspec090-mesh-wave.py'
       - 'tools/lowspec090-mesh-wave.rs'
+      - 'tools/apply-lowspec090-mesh-scopes.py'
 permissions:
   contents: read
 concurrency:
@@ -62,7 +63,7 @@ jobs:
           report = {
               "base": base, "legacy_wrapper": legacy,
               "wrapper": os.environ["LOWSPEC_WRAPPER_SHA"],
-              "scope": "NoMesh physical-wave selection and noninitializing host probe; runtime callers pending",
+              "scope": "NoMesh compute/index/vertex translation scopes and packing; lowering callers pending",
               "archive_sha256": expected,
               "modules": [],
               "mesh_integrated": False, "gameplay_verified": False,
@@ -129,6 +130,14 @@ jobs:
           save()
           if wave_test.returncode or report["physical_wave_tests"]["tests_passed"] != 2:
               raise SystemExit(1)
+          scopes = subprocess.run([sys.executable, str(pathlib.Path.cwd() / "tools/apply-lowspec090-mesh-scopes.py"),
+                                   "--source", str(root)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          if scopes.returncode != 0:
+              report["mesh_scope_stage_exit_code"] = scopes.returncode
+              save()
+              raise SystemExit(scopes.returncode)
+          report["mesh_scope_stage"] = json.loads(scopes.stdout)
+          save()
           pairs = (
               ("crates/larp-gpu/src/mesh_emu.rs", "crates/larp-gpu/src/lib.rs"),
               ("crates/larp-shader/src/emit/mesh_emu.rs", "crates/larp-shader/src/emit/mod.rs"),
@@ -245,6 +254,12 @@ jobs:
                               "--message-format=json", "group_bytes_layout_is_consistent", "--", "--test-threads=1"])
               report["shader_layout_test"] = test
               save()
+              if test["cargo_exit_code"] == 0:
+                  scope_test = measure(["cargo", "test", "--locked", "-p", "larp-shader", "--lib",
+                                        "--message-format=json", "mesh_scope_restoration_after_unwind",
+                                        "--", "--test-threads=1"])
+                  report["mesh_scope_test"] = scope_test
+                  save()
               gpu = measure(["cargo", "check", "--locked", "-p", "larp-gpu", "--lib", "--message-format=json"])
               report["gpu_check"] = gpu
               if gpu["cargo_exit_code"] == 0:
@@ -259,6 +274,9 @@ jobs:
               rc = gpu["cargo_exit_code"] or test["cargo_exit_code"] or (0 if test["tests_passed"] == 1 else 1)
               if not rc and any(v["cargo_exit_code"] != 0 or v["tests_passed"] != 1
                                 for v in report.get("gpu_record_tests", {}).values()):
+                  rc = 1
+              if not rc and (report.get("mesh_scope_test", {}).get("cargo_exit_code") != 0
+                             or report.get("mesh_scope_test", {}).get("tests_passed") != 1):
                   rc = 1
           else:
               rc = shader["cargo_exit_code"]
