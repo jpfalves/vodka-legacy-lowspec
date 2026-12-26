@@ -200,6 +200,88 @@ jobs:
               roots = [n[:-len(anchor)] for n in names if n.endswith(anchor)]
               assert len(roots) == 1, "Ambiguous archive root"
               prefix = roots[0]
+              # Fix the two public mesh-test errors: the real finalization
+              # method must return the Dxil module before serialization.
+              # Keep the native finalizer body; reuse only the reference
+              # method signature and serialization wrapper. Fail closed
+              # if the two implementations do not share this boundary.
+              def method(data, name):
+                  pat = (rb"(?m)^    (?:pub(?:\([^\n)]*\))? )?fn " + name.encode()
+                         + rb"\s*\([^\n]*\)[^\n{]*\{[^\n]*\n")
+                  matches = list(re.finditer(pat, data))
+                  if len(matches) != 1:
+                      return None
+                  start = matches[0]
+                  end = re.search(rb"(?m)^    \}[ \t]*\r?$", data[start.end():])
+                  if not end:
+                      return None
+                  return (start.start(), start.end(), start.end() + end.start(),
+                          start.end() + end.end())
+              shader_rel = "crates/larp-shader/src/emit/shader.rs"
+              shader_path = root / shader_rel
+              native_shader = shader_path.read_bytes().replace(b"\r\n", b"\n")
+              legacy_shader = z.read(prefix + shader_rel).replace(b"\r\n", b"\n")
+              nf = method(native_shader, "finish")
+              pf = method(legacy_shader, "finish")
+              pm = method(legacy_shader, "finish_module")
+              if nf and pf and pm and not method(native_shader, "finish_module"):
+                  nbody = native_shader[nf[1]:nf[2]]
+                  pbody = legacy_shader[pf[1]:pf[2]]
+                  mbody = legacy_shader[pm[1]:pm[2]]
+                  # The native finish method ends by serializing a local
+                  # module. Verify the public wrapper invokes the same
+                  # serializer and the split method returns that module.
+                  tail = re.search(rb"(?m)^([ \t]*)([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\(&([A-Za-z_]\w*)\)[ \t]*\n?\s*\Z", nbody)
+                  if (tail and tail[2] + b"(" in pbody and b"finish_module(" in pbody
+                          and re.fullmatch(rb"[A-Za-z_]\w*", mbody.strip().splitlines()[-1].strip())
+                          and b"Vec<u8>" in native_shader[nf[0]:nf[1]]
+                          and b"Vec<u8>" in legacy_shader[pf[0]:pf[1]]):
+                      module_body = nbody[:tail.start()] + tail[1] + tail[3] + b"\n"
+                      module_method = legacy_shader[pm[0]:pm[1]] + module_body + native_shader[nf[2]:nf[3]]
+                      wrapper = legacy_shader[pf[0]:pf[3]]
+                      result = native_shader[:nf[0]] + module_method + b"\n\n" + wrapper + native_shader[nf[3]:]
+                      shader_path.write_bytes(result)
+                      report["shader_finalization"] = {"split_staged": True, "adapted_blob": git_blob(result)}
+                  else:
+                      report["shader_finalization"] = {"split_staged": False, "reason": "serialization_boundary_mismatch"}
+              else:
+                  report["shader_finalization"] = {"split_staged": False, "reason": "method_anchor_mismatch"}
+              # Fix the missing HostShader field on the native DXIL-only
+              # replacement path. It cannot synthesize mesh output metadata:
+              # require the public reference to declare this exact None.
+              replacement_rel = "crates/larp-gpu/src/shader_replace.rs"
+              replacement = root / replacement_rel
+              native_replace = replacement.read_bytes().replace(b"\r\n", b"\n")
+              legacy_replace = z.read(prefix + replacement_rel).replace(b"\r\n", b"\n")
+              assert git_blob(native_replace) == "6eed7dd8d2ebd45ba85423f133d7b4f1248b23c7"
+              def replacement_window(data):
+                  found = list(re.finditer(rb"(?m)^\s*(?:pub(?:\([^\n)]*\))?\s+)?fn without_translation\(", data))
+                  if len(found) != 1:
+                      return None
+                  # The literal is in this function before the next declaration.
+                  start = found[0].end()
+                  following = re.search(rb"(?m)^\s*(?:pub(?:\([^\n)]*\))?\s+)?fn [A-Za-z_]\w*\(", data[start:])
+                  end = start + following.start() if following else len(data)
+                  return start, end
+              nw = replacement_window(native_replace)
+              pw = replacement_window(legacy_replace)
+              if nw and pw:
+                  original = native_replace[nw[0]:nw[1]]
+                  public_replacement = legacy_replace[pw[0]:pw[1]]
+                  literal = rb"(?m)(\bHostShader\s*\{\r?\n)([ \t]+)(stage\s*:)"
+                  if (len(re.findall(literal, original)) == 1
+                          and re.search(rb"\bmesh_emu\s*:\s*None\b", public_replacement)
+                          and not re.search(rb"\bmesh_emu\s*:", original)):
+                      corrected = re.sub(literal, lambda m: m[1] + m[2] + b"mesh_emu: None,\n" + m[2] + m[3],
+                                         original, count=1)
+                      result = native_replace[:nw[0]] + corrected + native_replace[nw[1]:]
+                      replacement.write_bytes(result)
+                      report["shader_replace_mesh_metadata"] = {"staged": True, "adapted_blob": git_blob(result)}
+                  else:
+                      report["shader_replace_mesh_metadata"] = {"staged": False, "reason": "public_literal_mismatch"}
+              else:
+                  report["shader_replace_mesh_metadata"] = {"staged": False, "reason": "function_anchor_mismatch"}
+              save()
               for module, parent in pairs:
                   assert prefix + module in names and prefix + parent in names, "Missing public mesh module"
                   dest = root / module
@@ -268,11 +350,19 @@ jobs:
                   "crates/larp-gpu/src/shader.rs", "crates/larp-gpu/src/lib.rs",
                   "crates/larp-gpu/src/cardmem.rs", "crates/larp-gpu/src/descriptor/stage.rs",
                   "crates/larp-gpu/src/resource.rs", "crates/larp-gpu/src/pipeline.rs",
+                  "crates/larp-gpu/src/shader_replace.rs", "crates/larp-gpu/src/shader_cache.rs",
+                  "crates/larp-gpu/src/halves.rs", "crates/larp-gpu/src/pipeline/inline_v2.rs",
+                  "crates/larp-gpu/src/pipeline/evidence.rs",
                   "crates/larp-gpu/src/pipeline/host.rs",
                   "crates/larp-shader/src/lib.rs", "crates/larp-shader/src/emit/mod.rs",
               ):
                   if prefix + known in names:
                       public[known] = z.read(prefix + known).decode("utf-8")
+              for member in sorted(names):
+                  if member.startswith(prefix + "crates/larp-gpu/src/") and member.endswith(".rs"):
+                      known = member[len(prefix):]
+                      if known not in public:
+                          public[known] = z.read(member).decode("utf-8")
           save()
           # For the adapted native lowerer, recognize only selected public
           # Legacy mesh identifiers, never raw diagnostics or source snippets.
@@ -372,6 +462,8 @@ jobs:
                             "gpu_check": report.get("gpu_check", {}).get("error_counts"),
                             "mesh_integrated": False, "executable_package": False}))
           # Print sanitized receipt fields only, not raw compiler output.
+          print(json.dumps({"shader_finalization": report.get("shader_finalization"),
+                            "shader_replace_mesh_metadata": report.get("shader_replace_mesh_metadata")}))
           for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
               result = report.get(phase)
               if result is not None:
