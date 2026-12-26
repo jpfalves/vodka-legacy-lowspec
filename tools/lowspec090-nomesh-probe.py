@@ -190,7 +190,7 @@ with zipfile.ZipFile(archive) as z:
         # (the two releases do not necessarily share its name).
         header_ok = bool(re.search(rb"fn finish_module\s*\(\s*(?:mut )?self\s*\)\s*->", module_header))
         native_header_ok = bool(re.search(rb"fn finish\s*\(\s*(?:mut )?self\s*\)\s*->\s*Vec<u8>", native_header))
-        if tail and header_ok and native_header_ok and b"finish_module(" in pbody:
+        if tail and header_ok and native_header_ok:
             module_body = nbody[:tail.start()] + tail[1] + tail[3] + b"\n"
             module_method = module_header + module_body + native_shader[nf[2]:nf[3]]
             wrapper = native_header + tail[1] + b"let module = self.finish_module();\n" + tail[1] + tail[2] + b"(&module)\n" + native_shader[nf[2]:nf[3]]
@@ -236,6 +236,34 @@ with zipfile.ZipFile(archive) as z:
             report["shader_replace_mesh_metadata"] = {"staged": False, "reason": "public_literal_mismatch"}
     else:
         report["shader_replace_mesh_metadata"] = {"staged": False, "reason": "function_anchor_mismatch"}
+    # GPU-feature build revealed the exact missing field in the existing
+    # native fallback shader constructor. Reference confirms that this
+    # pre-existing non-emulated fallback has no mesh output metadata.
+    host_rel = "crates/larp-shader/src/emit/host.rs"
+    host_path = root / host_rel
+    native_host = host_path.read_bytes().replace(b"\r\n", b"\n")
+    public_host = z.read(prefix + host_rel).replace(b"\r\n", b"\n")
+    assert git_blob(native_host) == "e5248dbc614d88e701776a6ec1ea53a40746a584"
+    def stub_section(data):
+        found = list(re.finditer(rb"(?m)^\s*(?:pub(?:\([^\n)]*\))?\s+)?fn stub\(", data))
+        if len(found) != 1:
+            return None
+        start = found[0].end()
+        following = re.search(rb"(?m)^\s*(?:pub(?:\([^\n)]*\))?\s+)?fn [A-Za-z_]\w*\(", data[start:])
+        return start, start + following.start() if following else len(data)
+    ns = stub_section(native_host)
+    ps = stub_section(public_host)
+    assert ns and ps, "Pinned fallback shader function must be unique"
+    old = native_host[ns[0]:ns[1]]
+    verified = public_host[ps[0]:ps[1]]
+    literal = rb"(?m)(\bHostShader\s*\{\n)([ \t]+)(stage\s*:)"
+    assert len(re.findall(literal, old)) == 1
+    assert re.search(rb"\bmesh_emu\s*:\s*None\b", verified), "Public fallback shader metadata differs"
+    assert not re.search(rb"\bmesh_emu\s*:", old)
+    corrected = re.sub(literal, lambda m: m[1] + m[2] + b"mesh_emu: None,\n" + m[2] + m[3], old, count=1)
+    result = native_host[:ns[0]] + corrected + native_host[ns[1]:]
+    host_path.write_bytes(result)
+    report["host_shader_stub_metadata"] = {"staged": True, "adapted_blob": git_blob(result)}
     save()
     for module, parent in pairs:
         assert prefix + module in names and prefix + parent in names, "Missing public mesh module"
@@ -430,7 +458,8 @@ print(json.dumps({"cargo_exit_code": rc,
                   "mesh_integrated": False, "executable_package": False}))
 # Print sanitized receipt fields only, not raw compiler output.
 print(json.dumps({"shader_finalization": report.get("shader_finalization"),
-                  "shader_replace_mesh_metadata": report.get("shader_replace_mesh_metadata")}))
+                  "shader_replace_mesh_metadata": report.get("shader_replace_mesh_metadata"),
+                  "host_shader_stub_metadata": report.get("host_shader_stub_metadata")}))
 for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
     result = report.get(phase)
     if result is not None:
