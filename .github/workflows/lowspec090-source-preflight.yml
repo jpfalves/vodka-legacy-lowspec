@@ -9,6 +9,9 @@ on:
       - '.github/workflows/lowspec090-source-preflight.yml'
 permissions:
   contents: read
+concurrency:
+  group: lowspec090-source-preflight-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   reconstruct:
     runs-on: ubuntu-latest
@@ -24,7 +27,7 @@ jobs:
           VODKA_SOURCE_READ_TOKEN: ${{ secrets.VODKA_SOURCE_READ_TOKEN }}
         run: |
           if [ -z "$VODKA_SOURCE_READ_TOKEN" ]; then
-            echo '::error::Configure VODKA_SOURCE_READ_TOKEN with read-only access to the authorized jpfalves/vodka-source repository.'
+            echo '::error::Missing Actions repository secret VODKA_SOURCE_READ_TOKEN in jpfalves/vodka-legacy-lowspec. Set it under repository Settings > Secrets and variables > Actions > Repository secrets; scope the token to read-only jpfalves/vodka-source.'
             exit 1
           fi
       - name: Check out authorized source with original history
