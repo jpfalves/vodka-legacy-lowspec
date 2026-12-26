@@ -7,6 +7,7 @@ on:
       - 'tools/apply-lowspec090-budget.py'
       - 'tools/apply-lowspec090-root-cbv.py'
       - 'tools/apply-lowspec090-root-srv.py'
+      - 'tools/apply-lowspec090-promoted-root.py'
       - 'tools/audit-lowspec090-conflicts.py'
       - 'experiments/lowspec-v2/lowspec_budget.rs'
       - '.github/workflows/lowspec090-integration.yml'
@@ -88,7 +89,11 @@ jobs:
         run: |
           python tools/apply-lowspec090-root-srv.py --source vodka-base > "$env:RUNNER_TEMP\lowspec090-root-srv.json"
           if ($LASTEXITCODE -ne 0) { throw "Native root-SRV adaptation failed." }
-      - name: Windows typecheck (budget and native root views, not LowSpec V2)
+      - name: Adapt promoted root failure and short upload bounds
+        run: |
+          python tools/apply-lowspec090-promoted-root.py --source vodka-base > "$env:RUNNER_TEMP\lowspec090-promoted-root.json"
+          if ($LASTEXITCODE -ne 0) { throw "Promoted root adaptation failed." }
+      - name: Windows typecheck (scoped budget and root-view corrections, not LowSpec V2)
         working-directory: vodka-base
         run: |
           cargo check --locked -p larp-gpu --lib --tests *> "$env:RUNNER_TEMP\lowspec-budget-check.log"
@@ -178,4 +183,27 @@ jobs:
         with:
           name: lowspec090-root-srv-evidence
           path: ${{ runner.temp }}/lowspec090-root-srv.json
+          if-no-files-found: error
+      - name: Execute promoted root missing-zero and cache recovery regression
+        working-directory: vodka-base
+        run: |
+          $log = "$env:RUNNER_TEMP\lowspec-promoted-root-test.log"
+          cargo test --locked -p larp-gpu --lib missing_zero_resource_refuses_root_binding_and_retries_without_cache -- --test-threads=1 *> $log
+          $code = $LASTEXITCODE
+          $summary = Select-String -Path $log -Pattern 'test result: ok\. 1 passed; 0 failed' | Select-Object -Last 1
+          if ($code -ne 0 -or $null -eq $summary) {
+            $codes = Select-String -Path $log -Pattern 'error\[E[0-9]+\]' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+            Write-Host ("Compiler error codes: " + ($codes -join ', '))
+            throw "Expected one promoted root missing-zero regression to pass (exit $code)."
+          }
+          $receipt = Get-Content "$env:RUNNER_TEMP\lowspec090-promoted-root.json" -Raw | ConvertFrom-Json
+          $receipt | Add-Member -NotePropertyName tests_passed -NotePropertyValue 1
+          $receipt | Add-Member -NotePropertyName wrapper -NotePropertyValue "${{ github.sha }}"
+          $receipt | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\lowspec090-promoted-root.json"
+          Write-Host "Promoted root missing-zero regression passed. The short-upload WARP regression and mesh/gameplay remain pending."
+      - name: Upload promoted root evidence only
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowspec090-promoted-root-evidence
+          path: ${{ runner.temp }}/lowspec090-promoted-root.json
           if-no-files-found: error
