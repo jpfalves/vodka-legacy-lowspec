@@ -25,9 +25,27 @@ def blob(data):
     return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
 
 
+class StageError(Exception):
+    """Only fixed identifiers are allowed in the sanitized receipt."""
+
+
+def require(condition, code):
+    if not condition:
+        raise StageError(code)
+
+
+def read_pinned(root, path):
+    raw = (root / path).read_bytes()
+    # Windows checkout may set core.autocrlf. Normalize only if that
+    # recovers the exact pinned Git blob, never accept an arbitrary edit.
+    if blob(raw) != PINS[path]:
+        raw = raw.replace(b"\r\n", b"\n")
+    require(blob(raw) == PINS[path], "host_blob_mismatch" if path == HOST else "emit_blob_mismatch")
+    return raw
+
+
 def once(data, old, new):
-    if data.count(old) != 1:
-        raise ValueError("Unique native insertion anchor required")
+    require(data.count(old) == 1, "native_anchor_mismatch")
     return data.replace(old, new, 1)
 
 
@@ -48,13 +66,10 @@ pub fn set_host_physical_wave_range(min: u32, max: u32) {
 
 
 def apply(root, rust):
-    host = (root / HOST).read_bytes()
-    emit = (root / EMIT).read_bytes()
-    for path, data in ((HOST, host), (EMIT, emit)):
-        if blob(data) != PINS[path]:
-            raise ValueError("Pinned native source mismatch")
-    if (root / MODULE).exists() or b"host_if_initialized" in host or b"set_host_physical_wave_range" in host or b"mod mesh_wave;" in emit:
-        raise ValueError("Existing physical wave integration requires review")
+    host = read_pinned(root, HOST)
+    emit = read_pinned(root, EMIT)
+    require(not ((root / MODULE).exists() or b"host_if_initialized" in host or b"set_host_physical_wave_range" in host or b"mod mesh_wave;" in emit),
+            "already_staged")
     host = once(host, HOST_ANCHOR, GETTER + HOST_ANCHOR)
     host = once(host, WAVE_ANCHOR, WAVE_ANCHOR + WAVE_CALL)
     emit = emit.rstrip(b"\r\n") + b"\n" + EMIT_APPEND
@@ -69,17 +84,17 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     args = parser.parse_args()
     root = args.source.resolve()
-    assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == BASE
-    parts = sorted((HERE / "vodka092_candidate").glob("legacy-overlay.patch.gz.*"))
-    assert len(parts) == 13
+    require(subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == BASE, "base_head_mismatch")
+    parts = [HERE / "vodka092_candidate" / f"legacy-overlay.patch.gz.{i:02}" for i in range(13)]
+    require(all(p.is_file() for p in parts), "public_overlay_parts_missing")
     packed = b"".join(p.read_bytes() for p in parts)
-    assert hashlib.sha256(packed).hexdigest() == PUBLIC_GZIP
+    require(hashlib.sha256(packed).hexdigest() == PUBLIC_GZIP, "public_overlay_digest_mismatch")
     patch = gzip.decompress(packed)
-    assert hashlib.sha256(patch).hexdigest() == PUBLIC_PATCH
-    assert b"+fn fixed_wave64(min: u32, max: u32) -> bool {\n+    min == 64 && max == 64\n }" in patch
-    assert b"+pub(crate) fn host_if_initialized() -> Option<&'static Host> {\n+    HOST.get().and_then(|h| h.as_ref().ok())\n+}" in patch
-    rust = (HERE / "lowspec090-mesh-wave.rs").read_bytes()
-    assert b"fn fixed_wave64(min: u32, max: u32) -> bool {\n    min == 64 && max == 64\n}" in rust
+    require(hashlib.sha256(patch).hexdigest() == PUBLIC_PATCH, "public_patch_digest_mismatch")
+    require(b"+fn fixed_wave64(min: u32, max: u32) -> bool {\n+    min == 64 && max == 64\n }" in patch, "public_wave_predicate_mismatch")
+    require(b"+pub(crate) fn host_if_initialized() -> Option<&'static Host> {\n+    HOST.get().and_then(|h| h.as_ref().ok())\n+}" in patch, "public_host_getter_mismatch")
+    rust = (HERE / "lowspec090-mesh-wave.rs").read_bytes().replace(b"\r\n", b"\n")
+    require(b"fn fixed_wave64(min: u32, max: u32) -> bool {\n    min == 64 && max == 64\n}" in rust, "wave_module_predicate_mismatch")
     result = apply(root, rust)
     print(json.dumps({"base": BASE, "legacy_wrapper": LEGACY, "public_overlay_sha256": PUBLIC_GZIP,
                       "physical_wave_staged": True, "adapted_files": result,
@@ -87,4 +102,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except StageError as err:
+        print(json.dumps({"physical_wave_staged": False, "code": str(err)}))
+        raise SystemExit(1)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # Do not expose private paths, source, traceback or stderr.
+        print(json.dumps({"physical_wave_staged": False, "code": "stage_io_or_value_error"}))
+        raise SystemExit(1)

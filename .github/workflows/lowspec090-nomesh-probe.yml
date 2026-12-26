@@ -95,6 +95,18 @@ jobs:
                                  "--source", str(root)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
           if wave.returncode != 0:
               report["physical_wave_stage_exit_code"] = wave.returncode
+              # Accept only fixed error identifiers; never preserve raw
+              # process output, private paths, tracebacks or source.
+              allowed = {"host_blob_mismatch", "emit_blob_mismatch", "native_anchor_mismatch",
+                         "already_staged", "base_head_mismatch", "public_overlay_parts_missing",
+                         "public_overlay_digest_mismatch", "public_patch_digest_mismatch",
+                         "public_wave_predicate_mismatch", "public_host_getter_mismatch",
+                         "wave_module_predicate_mismatch", "stage_io_or_value_error"}
+              try:
+                  code = json.loads(wave.stdout).get("code")
+              except (ValueError, AttributeError):
+                  code = None
+              report["physical_wave_stage_failure"] = code if isinstance(code, str) and code in allowed else "unknown"
               save()
               raise SystemExit(wave.returncode)
           report["physical_wave_stage"] = json.loads(wave.stdout)
