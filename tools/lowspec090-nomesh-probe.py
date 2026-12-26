@@ -184,18 +184,21 @@ with zipfile.ZipFile(archive) as z:
         # module. Verify the public wrapper invokes the same
         # serializer and the split method returns that module.
         tail = re.search(rb"(?m)^([ \t]*)([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\(&([A-Za-z_]\w*)\)[ \t]*\n?\s*\Z", nbody)
-        if (tail and tail[2] + b"(" in pbody and b"finish_module(" in pbody
-                and re.fullmatch(rb"[A-Za-z_]\w*", mbody.strip().splitlines()[-1].strip())
-                and b"Vec<u8>" in native_shader[nf[0]:nf[1]]
-                and b"Vec<u8>" in legacy_shader[pf[0]:pf[1]]):
+        native_header = native_shader[nf[0]:nf[1]]
+        module_header = legacy_shader[pm[0]:pm[1]]
+        # Use the native serializer verbatim, not the public serializer
+        # (the two releases do not necessarily share its name).
+        header_ok = bool(re.search(rb"fn finish_module\s*\(\s*(?:mut )?self\s*\)\s*->", module_header))
+        native_header_ok = bool(re.search(rb"fn finish\s*\(\s*(?:mut )?self\s*\)\s*->\s*Vec<u8>", native_header))
+        if tail and header_ok and native_header_ok and b"finish_module(" in pbody:
             module_body = nbody[:tail.start()] + tail[1] + tail[3] + b"\n"
-            module_method = legacy_shader[pm[0]:pm[1]] + module_body + native_shader[nf[2]:nf[3]]
-            wrapper = legacy_shader[pf[0]:pf[3]]
+            module_method = module_header + module_body + native_shader[nf[2]:nf[3]]
+            wrapper = native_header + tail[1] + b"let module = self.finish_module();\n" + tail[1] + tail[2] + b"(&module)\n" + native_shader[nf[2]:nf[3]]
             result = native_shader[:nf[0]] + module_method + b"\n\n" + wrapper + native_shader[nf[3]:]
             shader_path.write_bytes(result)
             report["shader_finalization"] = {"split_staged": True, "adapted_blob": git_blob(result)}
         else:
-            report["shader_finalization"] = {"split_staged": False, "reason": "serialization_boundary_mismatch"}
+            report["shader_finalization"] = {"split_staged": False, "reason": "serialization_boundary_mismatch", "native_tail": bool(tail), "module_header": header_ok, "native_header": native_header_ok, "public_wrapper_calls_split": b"finish_module(" in pbody}
     else:
         report["shader_finalization"] = {"split_staged": False, "reason": "method_anchor_mismatch"}
     # Fix the missing HostShader field on the native DXIL-only
@@ -311,7 +314,7 @@ with zipfile.ZipFile(archive) as z:
         if prefix + known in names:
             public[known] = z.read(prefix + known).decode("utf-8")
     for member in sorted(names):
-        if member.startswith(prefix + "crates/larp-gpu/src/") and member.endswith(".rs"):
+        if member.startswith((prefix + "crates/", prefix + "apps/")) and member.endswith(".rs"):
             known = member[len(prefix):]
             if known not in public:
                 public[known] = z.read(member).decode("utf-8")
@@ -359,12 +362,24 @@ def measure(cmd):
                     continue
                 path = span.get("file_name", "").replace(chr(92), "/")
                 match = next((p for p in public if path == p or path.endswith("/" + p)), None)
-                if not match:
-                    continue
-                symbols = sorted({s for s in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", msg.get("message", ""))
-                                  if re.search(r"\b" + re.escape(s) + r"\b", public[match])})
-                errors.append({"module": match, "line": span.get("line_start"),
-                               "code": code, "public_identifiers": symbols})
+                ids = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", msg.get("message", ""))
+                if match:
+                    symbols = sorted({s for s in ids
+                                      if re.search(r"\b" + re.escape(s) + r"\b", public[match])})
+                    errors.append({"module": match, "line": span.get("line_start"),
+                                   "code": code, "public_identifiers": symbols})
+                else:
+                    # Identify non-public spans without exposing their paths.
+                    parts = re.search(r"(?:^|/)((?:crates|apps)/[^:]+\.rs)$", path)
+                    rel = parts[1] if parts else path
+                    safe_ids = sorted({s for s in ids if s in {
+                        "HostShader", "MeshEmu", "MeshOutput", "Lowered", "Shader",
+                        "mesh_emu", "finish_module", "first_bind", "HostPipeline",
+                        "FirstBindSet", "Built", "first_bind_set",
+                    }})
+                    errors.append({"path_sha256": hashlib.sha256(rel.encode()).hexdigest(),
+                                   "line": span.get("line_start"), "code": code,
+                                   "public_identifiers": safe_ids})
         rc = proc.wait()
     return {"cargo_exit_code": rc, "error_counts": dict(counts),
             "public_module_errors": errors[:200], "public_module_errors_total": len(errors),
