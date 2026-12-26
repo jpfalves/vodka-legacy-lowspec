@@ -158,8 +158,8 @@ with zipfile.ZipFile(archive) as z:
     # method signature and serialization wrapper. Fail closed
     # if the two implementations do not share this boundary.
     def method(data, name):
-        pat = (rb"(?m)^    (?:pub(?:\([^\n)]*\))? )?fn " + name.encode()
-               + rb"\s*\([^\n]*\)[^\n{]*\{[^\n]*\n")
+        pat = (rb"(?m)^    (?:pub(?:\([^\n)]*\))? )?(?:unsafe )?fn " + name.encode()
+               + rb"\s*\([^{}]*?\)[^{}]*?\{[ \t]*\n")
         matches = list(re.finditer(pat, data))
         if len(matches) != 1:
             return None
@@ -193,6 +193,46 @@ with zipfile.ZipFile(archive) as z:
                                          "adapted_blob": git_blob(result)}
     else:
         report["shader_finalization"] = {"public_test_helper_staged": False, "reason": "method_anchor_mismatch"}
+    # Complete the actual pinned test finalizer. finish_module() in the
+    # public reference calls finish_parts(); preserve the native runtime
+    # finish() and use this exact reference implementation for regressions.
+    current_shader = shader_path.read_bytes()
+    public_parts = method(legacy_shader, "finish_parts")
+    native_finish = method(current_shader, "finish")
+    public_finish = method(legacy_shader, "finish")
+    report["mesh_finish_parts"] = {"staged": False}
+    def impl_at(data, pos):
+        found = list(re.finditer(rb"(?m)^impl[^\n{]*\{[ \t]*\n", data[:pos]))
+        return found[-1][0] if found else None
+    if public_parts and native_finish and public_finish and not method(current_shader, "finish_parts"):
+        owner = impl_at(legacy_shader, public_parts[0])
+        if owner and owner == impl_at(legacy_shader, public_finish[0]) == impl_at(current_shader, native_finish[0]):
+            definition = legacy_shader[public_parts[0]:public_parts[3]]
+            assert b"todo!" not in definition and b"unimplemented!" not in definition
+            offset = native_finish[3]
+            result = current_shader[:offset] + b"\n\n    #[cfg(test)]\n" + definition + current_shader[offset:]
+            assert result[native_finish[0]:native_finish[3]] == current_shader[native_finish[0]:native_finish[3]]
+            shader_path.write_bytes(result)
+            report["mesh_finish_parts"] = {"staged": True, "public_method_sha256": hashlib.sha256(definition).hexdigest(),
+                                            "adapted_blob": git_blob(result), "native_finish_preserved": True}
+    # Backport the real resource-scoped immediate UAV barrier implementation.
+    # Keep all native barriers and resource lifetime logic; never substitute a
+    # global/no-op barrier or fabricate the mesh batch state.
+    gpu_host_rel = "crates/larp-gpu/src/host.rs"
+    gpu_host_path = root / gpu_host_rel
+    native_gpu_host = gpu_host_path.read_bytes().replace(b"\r\n", b"\n")
+    public_gpu_host = z.read(prefix + gpu_host_rel).replace(b"\r\n", b"\n")
+    report["immediate_uav_barrier"] = {"staged": False}
+    barrier = method(public_gpu_host, "uav_buffer_now")
+    if barrier and not method(native_gpu_host, "uav_buffer_now"):
+        owner = impl_at(public_gpu_host, barrier[0])
+        if owner and native_gpu_host.count(owner) == 1:
+            definition = public_gpu_host[barrier[0]:barrier[3]] + b"\n"
+            assert b"todo!" not in definition and b"unimplemented!" not in definition
+            result = native_gpu_host.replace(owner, owner + definition + b"\n", 1)
+            gpu_host_path.write_bytes(result)
+            report["immediate_uav_barrier"] = {"staged": True, "public_method_sha256": hashlib.sha256(definition).hexdigest(),
+                                               "adapted_blob": git_blob(result)}
     # The actual layout regressions also require the public DXIL
     # output-store inspection method. Locate its pinned implementation
     # and add it to the same native impl, never weakening the assertions.
@@ -488,7 +528,9 @@ print(json.dumps({"cargo_exit_code": rc,
 print(json.dumps({"shader_finalization": report.get("shader_finalization"),
                   "shader_replace_mesh_metadata": report.get("shader_replace_mesh_metadata"),
                   "host_shader_stub_metadata": report.get("host_shader_stub_metadata"),
-                  "public_store_output_inspector": report.get("public_store_output_inspector")}))
+                  "public_store_output_inspector": report.get("public_store_output_inspector"),
+                  "mesh_finish_parts": report.get("mesh_finish_parts"),
+                  "immediate_uav_barrier": report.get("immediate_uav_barrier")}))
 for phase in ("shader_check", "shader_layout_test", "mesh_scope_test", "gpu_check"):
     result = report.get(phase)
     if result is not None:
