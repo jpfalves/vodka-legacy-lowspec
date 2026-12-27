@@ -1,0 +1,105 @@
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index d6306b60b6a09c6d8aa93609ff3ea1e972797936..e48314e0ee97b81bb0ebf49f4b206a1db7f98ba6 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -907,11 +907,10 @@ fn bind_prep<const N: usize>(
+ }
+ 
+ fn same_user_data(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+-    match (&a.user_data, &b.user_data) {
+-        (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),
+-        (None, None) => true,
+-        _ => false,
+-    }
++    record::same_constants(
++        a.user_data.as_ref().map(|(p,v)| (*p,v.as_slice())),
++        b.user_data.as_ref().map(|(p,v)| (*p,v.as_slice())),
++    )
+ }
+ 
+ fn changed_view(previous: Option<&[(u32, u8, u64)]>, index: usize, current: &(u32, u8, u64)) -> bool {
+@@ -1891,14 +1890,18 @@ pub(crate) fn flush_batch(
+             }
+             let binding=item.bindings.cs();
+             let same = same_pipeline && prev_cs.is_some_and(|p| p.bindings.same_cs(&item.bindings));
+-            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| p.bindings.cs());
++            // Constants are inline values, not static root descriptors. A
++            // changed view must not make an unchanged constant block dirty.
++            // Same PSO/signature only: the existing view-delta switch still
++            // controls descriptor replay, independently of constants.
++            let previous = prev_cs.filter(|_| same_pipeline).map(|p| p.bindings.cs());
+             if !same && let Some((param, vals)) = &binding.user_data
+                 && !previous.is_some_and(|p| same_user_data(p, binding))
+             {
+                 let s = vals.as_slice();
+                 l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+             }
+-            let previous_views = previous.map(|p| p.views.as_slice());
++            let previous_views = previous.filter(|_| delta || same).map(|p| p.views.as_slice());
+             for (i, view @ &(param, kind, va)) in binding.views.as_slice().iter().enumerate().filter(|_| !same) {
+                 if !changed_view(previous_views, i, view) {
+                     continue;
+@@ -2086,7 +2089,7 @@ pub(crate) fn flush_batch(
+             }
+             let stages = item.bindings.gfx().as_slice();
+             let same = same_pipeline && prev_gfx.is_some_and(|p| p.bindings.same_gfx(&item.bindings));
+-            let previous = prev_gfx.filter(|p| same_pipeline && (delta || same) && p.bindings.gfx().as_slice().len() == stages.len())
++            let previous = prev_gfx.filter(|p| same_pipeline && p.bindings.gfx().as_slice().len() == stages.len())
+                 .map(|p| p.bindings.gfx().as_slice());
+             for (index, stage) in stages.iter().enumerate().filter(|_| !same) {
+                 let prior = previous.and_then(|p| p.get(index));
+@@ -2096,7 +2099,7 @@ pub(crate) fn flush_batch(
+                     let s = vals.as_slice();
+                     l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+                 }
+-                let previous_views = prior.map(|p| p.views.as_slice());
++                let previous_views = prior.filter(|_| delta || same).map(|p| p.views.as_slice());
+                 for (i, view @ &(param, kind, va)) in stage.views.as_slice().iter().enumerate() {
+                     if !changed_view(previous_views, i, view) {
+                         continue;
+diff --git a/crates/larp-gpu/src/mesh_emu/record.rs b/crates/larp-gpu/src/mesh_emu/record.rs
+index d5ee61fd05de3af3e29070a9ee361e5d1c91b251..105cfd573ca3759b3d699382cd6bd382ca1b56dc 100644
+--- a/crates/larp-gpu/src/mesh_emu/record.rs
++++ b/crates/larp-gpu/src/mesh_emu/record.rs
+@@ -28,6 +28,41 @@ pub(super) fn unchanged_extra<T: Eq>(
+     same_pipeline && previous.as_ref() == Some(&current)
+ }
+ 
++/// Exact whole root constants; descriptor changes are independent. Caller
++/// must first prove same PSO/signature and stage position.
++pub(super) fn same_constants(previous: Option<(u32, &[u32])>, current: Option<(u32, &[u32])>) -> bool {
++    previous == current
++}
++
++#[test]
++fn constants_replay_when_views_change() {
++    // Thousands of synthetic draw-like packets, each changing a view.
++    // Same pipeline consumes the same inline constants for four draws,
++    // except for resets at batch/PSO boundaries. Full view replay is
++    // unchanged, and every emitted constant block produces identical state.
++    let mut previous = None;
++    let mut actual = None;
++    let mut emitted = 0;
++    let mut full = 0;
++    for i in 0..9216u32 {
++        let reset = i % 64 == 0 || i % 16 == 0;
++        if reset { previous = None; actual = None; }
++        let words = [i / 4, 3, 8, 100];
++        let next = (if i % 32 < 16 { 1 } else { 2 }, words);
++        full += 1;
++        if !same_constants(previous.as_ref().map(|(p,v): &(u32,[u32;4])|(*p,v.as_slice())), Some((next.0,next.1.as_slice()))) {
++            emitted += 1;
++            actual = Some(next);
++        }
++        assert_eq!(actual, Some(next));
++        previous = Some(next);
++    }
++    assert_eq!((full,emitted),(9216,2304));
++    assert!(!same_constants(Some((1,&[0])),Some((2,&[0]))));
++    assert!(!same_constants(Some((1,&[0])),Some((1,&[0,0]))));
++    assert!(!same_constants(None,Some((1,&[0]))));
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
